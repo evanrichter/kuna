@@ -78,7 +78,7 @@ use kuna_base::types::{int4, int8, uint4, uintb};
 use crate::dtype::{type_metatype, Datatype};
 use crate::options::{BraceStyle, NamespaceStrategy};
 use crate::prettyprint::{
-    BraceStyle as EmitBraceStyle, Emit, EmitBase, EmitMarkup, EmitNoMarkup, EmitPrettyPrint,
+    BraceStyle as EmitBraceStyle, CommentKind, Emit, EmitBase, EmitMarkup, EmitNoMarkup, EmitPrettyPrint,
     LowLevel, MarkupProvenance, MarkupRef, SyntaxHighlight,
 };
 use crate::printlanguage::{
@@ -636,6 +636,22 @@ impl PrintCOptions {
 // ===========================================================================
 // Self-contained constant / type formatting
 // ===========================================================================
+
+/// (kuna) The [`CommentKind`] of a comment-database type mask.
+pub fn comment_kind(tp: uint4) -> CommentKind {
+    use crate::comment::comment_type as ct;
+    if tp & ct::WARNING != 0 {
+        CommentKind::Warning
+    } else if tp & ct::WARNINGHEADER != 0 {
+        CommentKind::WarningHeader
+    } else if tp & ct::HEADER != 0 {
+        CommentKind::Header
+    } else if tp & (ct::USER1 | ct::USER2 | ct::USER3) != 0 {
+        CommentKind::User
+    } else {
+        CommentKind::Other
+    }
+}
 
 /// The first run of decimal digits in `s`, parsed — the `{changes}` count a
 /// count-carrying warning text embeds.
@@ -1449,9 +1465,11 @@ impl Emit for PrintEmit {
     fn tag_field(&mut self, name: &str, hl: SyntaxHighlight, off: int4, markup: &MarkupRef) { pe_forward!(self.tag_field(name, hl, off, markup)) }
     fn tag_bit_field(&mut self, name: &str, hl: SyntaxHighlight, id: int4, markup: &MarkupRef) { pe_forward!(self.tag_bit_field(name, hl, id, markup)) }
     fn tag_comment(&mut self, name: &str, hl: SyntaxHighlight, spc: &std::rc::Rc<AddrSpace>, off: uintb) { pe_forward!(self.tag_comment(name, hl, spc, off)) }
+    fn tag_comment_kind(&mut self, name: &str, hl: SyntaxHighlight, spc: &std::rc::Rc<AddrSpace>, off: uintb, kind: CommentKind) { pe_forward!(self.tag_comment_kind(name, hl, spc, off, kind)) }
     fn tag_label(&mut self, name: &str, hl: SyntaxHighlight, spc: &std::rc::Rc<AddrSpace>, off: uintb) { pe_forward!(self.tag_label(name, hl, spc, off)) }
     fn tag_case_label(&mut self, name: &str, hl: SyntaxHighlight, markup: &MarkupRef, value: uintb) { pe_forward!(self.tag_case_label(name, hl, markup, value)) }
     fn print(&mut self, data: &str, hl: SyntaxHighlight) { pe_forward!(self.print(data, hl)) }
+    fn print_comment(&mut self, data: &str, hl: SyntaxHighlight, kind: CommentKind) { pe_forward!(self.print_comment(data, hl, kind)) }
 
     fn open_paren(&mut self, paren: &str, id: int4) -> int4 { pe_forward!(self.open_paren(paren, id)) }
     fn close_paren(&mut self, paren: &str, id: int4) { pe_forward!(self.close_paren(paren, id)) }
@@ -1510,6 +1528,16 @@ pub(crate) fn to_emit_brace(style: BraceStyle) -> EmitBraceStyle {
         BraceStyle::SkipLine => EmitBraceStyle::SkipLine,
     }
 }
+
+/// (kuna) An inline warning awaiting the end of its line: its slug, its address,
+/// the warning it records, and the comment kind its token takes.
+type EolWarn = (
+    String,
+    std::rc::Rc<kuna_base::space::AddrSpace>,
+    u64,
+    Option<crate::kuna_functionwarnings::Warning>,
+    CommentKind,
+);
 
 /// \brief The c-language print object (C++ `class PrintC : public
 /// PrintLanguage`, printc.hh:138).
@@ -1625,12 +1653,7 @@ pub struct PrintC {
     /// as one `// slug, slug` end-of-line comment by
     /// [`flush_eol_warnings`](PrintC::flush_eol_warnings) at the owning line's
     /// last token (statement `;`, `if (cond) {` header, prototype, ...).
-    pub(crate) eol_warns: Vec<(
-        String,
-        std::rc::Rc<kuna_base::space::AddrSpace>,
-        u64,
-        Option<crate::kuna_functionwarnings::Warning>,
-    )>,
+    pub(crate) eol_warns: Vec<EolWarn>,
     /// The analysis warnings the last plain render wrote, positioned in its text.
     warnings: Vec<crate::kuna_functionwarnings::Warning>,
     /// Per-document spelling for a local HighVariable whose recovered name
@@ -1904,9 +1927,10 @@ impl PrintC {
         // Until those passes land, the body slot is a single marker line so the
         // shell is a complete, brace-matched function.
         self.emit.tag_line();
-        self.emit.print(
+        self.emit.print_comment(
             "/* WARNING: body emission blocked on upstream decompilation passes (raw p-code IR) */",
             SyntaxHighlight::CommentColor,
+            CommentKind::Failure,
         );
         // (kuna warnstyle, DIV-39) drain any slug still pending from a
         // construct with no closer flush point onto the last body line, so no
@@ -2954,7 +2978,7 @@ impl PrintC {
                     None => "WARNING: structured blocks unavailable (structuring declined)".to_string(),
                 };
                 let text = format!("/* {warning} */");
-                self.emit.print(&text, SyntaxHighlight::CommentColor);
+                self.emit.print_comment(&text, SyntaxHighlight::CommentColor, CommentKind::Failure);
                 self.record_warning(crate::kuna_functionwarnings::Warning::new(None, &warning), &text);
             }
         }
@@ -3357,11 +3381,12 @@ impl PrintC {
             .collect();
         for text in plates {
             self.emit.tag_line();
-            self.emit.tag_comment(
+            self.emit.tag_comment_kind(
                 &format!("/* {text} */"),
                 SyntaxHighlight::CommentColor,
                 &space,
                 off,
+                CommentKind::Header,
             );
         }
         // Collect the matching header WARNING comments (the commentdb borrow is
@@ -3380,13 +3405,19 @@ impl PrintC {
             // slugs and flush at the end of the prototype line.
             let warning = crate::kuna_functionwarnings::Warning::new(Some(off), &text);
             if self.options.warn_inline {
-                self.eol_warns.push((warning_slug(&text), std::rc::Rc::clone(&space), off, Some(warning)));
+                self.eol_warns.push((
+                    warning_slug(&text),
+                    std::rc::Rc::clone(&space),
+                    off,
+                    Some(warning),
+                    CommentKind::WarningHeader,
+                ));
                 continue;
             }
             // emitLineComment(0, comm): a fresh line then the `/* text */` token.
             self.emit.tag_line();
             let token = format!("/* {text} */");
-            self.emit.tag_comment(&token, SyntaxHighlight::CommentColor, &space, off);
+            self.emit.tag_comment_kind(&token, SyntaxHighlight::CommentColor, &space, off, CommentKind::WarningHeader);
             self.record_warning(warning, &token);
         }
     }
@@ -4068,7 +4099,13 @@ impl PrintC {
             if arch.name_style_angr {
                 if let Some((ctext, spc, off)) = comment {
                     self.emit.spaces(1, 0);
-                    self.emit.tag_comment(&format!("// {ctext}"), SyntaxHighlight::CommentColor, &spc, off);
+                    self.emit.tag_comment_kind(
+                        &format!("// {ctext}"),
+                        SyntaxHighlight::CommentColor,
+                        &spc,
+                        off,
+                        CommentKind::Storage,
+                    );
                 }
             }
         }
@@ -4854,12 +4891,13 @@ impl PrintC {
                         space,
                         addr.get_offset(),
                         warning,
+                        CommentKind::Warning,
                     ));
                     self.commsorter.mark_last_emitted();
                     continue;
                 }
             }
-            self.emit_line_comment(-1, &text, &addr);
+            self.emit_line_comment(-1, &text, &addr, comment_kind(tp));
             if let Some(warning) = warning {
                 self.record_warning(warning, &String::from_utf8_lossy(&text));
             }
@@ -4883,9 +4921,14 @@ impl PrintC {
         let (space, off) = (std::rc::Rc::clone(&warns[0].1), warns[0].2);
         let joined =
             warns.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(", ");
+        let kind = if warns.iter().all(|w| w.4 == CommentKind::WarningHeader) {
+            CommentKind::WarningHeader
+        } else {
+            CommentKind::Warning
+        };
         self.emit.spaces(1, 0);
         let token = format!("// {joined}");
-        self.emit.tag_comment(&token, SyntaxHighlight::CommentColor, &space, off);
+        self.emit.tag_comment_kind(&token, SyntaxHighlight::CommentColor, &space, off, kind);
         for warning in warns.into_iter().filter_map(|w| w.3) {
             self.record_warning(warning, &token);
         }
@@ -4894,7 +4937,13 @@ impl PrintC {
     /// C++ `PrintLanguage::emitLineComment` (printlanguage.cc:596): a fresh line
     /// (at the comment indent) carrying `/* <text> */`.  The default C delimiters
     /// are `/* ` / ` */`; a negative `indent` uses the configured comment indent.
-    fn emit_line_comment(&mut self, indent: int4, text: &[u8], addr: &kuna_base::address::Address) {
+    fn emit_line_comment(
+        &mut self,
+        indent: int4,
+        text: &[u8],
+        addr: &kuna_base::address::Address,
+        kind: CommentKind,
+    ) {
         let indent = if indent < 0 { self.context.line_comment_indent() } else { indent };
         let (space, off) = match addr.get_space() {
             Some(s) => (std::rc::Rc::clone(s), addr.get_offset()),
@@ -4902,11 +4951,12 @@ impl PrintC {
         };
         self.emit.tag_line_indent(indent);
         let body = String::from_utf8_lossy(text);
-        self.emit.tag_comment(
+        self.emit.tag_comment_kind(
             &format!("/* {body} */"),
             SyntaxHighlight::CommentColor,
             &space,
             off,
+            kind,
         );
     }
 
