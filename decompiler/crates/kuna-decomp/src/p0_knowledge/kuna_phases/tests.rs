@@ -56,13 +56,13 @@ fn surface_count_is_101() {
 }
 
 #[test]
-fn settable_count_is_252() {
-    assert_eq!(kuna_num_settables(), 252);
-    assert_eq!(SETTABLE_TABLE.len(), 252);
+fn settable_count_is_253() {
+    assert_eq!(kuna_num_settables(), 253);
+    assert_eq!(SETTABLE_TABLE.len(), 253);
 }
 
 #[test]
-fn tier_counts_are_51_core_135_transform_66_analysis() {
+fn tier_counts_are_51_core_135_transform_67_analysis() {
     let mut core = 0;
     let mut transform = 0;
     let mut analysis = 0;
@@ -74,7 +74,7 @@ fn tier_counts_are_51_core_135_transform_66_analysis() {
             other => panic!("invalid tier {other:?} on {}", s.option),
         }
     }
-    assert_eq!((core, transform, analysis), (51, 135, 66));
+    assert_eq!((core, transform, analysis), (51, 135, 67));
 }
 
 #[test]
@@ -381,6 +381,9 @@ fn option_values_live_value_present_for_78() {
         // gate (no `live_field`); its live state is read console-side via
         // kuna_live_value, like the analysis-pass gates around it. Default-off.
         "rtti",
+        // (kuna) glibc 2.34+ `__wrap_main` recovery -- an analysis-tier gate with no
+        // codegen live reader, read console-side via kuna_live_value. Default-off.
+        "wrapmain",
         // (kuna) ELF libc-start `main` naming + prototype -- the ELF counterpart of
         // `machomain` above and the same seam: an analysis-tier gate with no
         // codegen live reader, read console-side via kuna_live_value. Default-ON.
@@ -1192,7 +1195,8 @@ fn emit_catalog_json_static_form_brackets_and_commas() {
     // +1 for `boolbranch`; its P3 row sits after `bytestorewidth`.
     // +1 for `chainassoc` (P9, from #2068) and +1 for `copiedconst` (P4) together.
     // +1 for `selectarith`; its P9 row sits after `boolbranch`.
-    assert_eq!(json.matches("},\n").count(), 251);
+    // +1 for `wrapmain`; its P1 row sits before `elfmain`.
+    assert_eq!(json.matches("},\n").count(), 252);
     // +1 for `calleefilledarg`; its P4 row sits after `stackaddrargtrial`.
     // +1 for `copiedconst`; its P4 row sits after `calleefilledarg`.
 }
