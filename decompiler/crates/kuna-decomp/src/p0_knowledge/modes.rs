@@ -679,6 +679,9 @@ mod tests {
             // ships opt-in without the aggressive-mode PE sweep and speed
             // measurement a preset flip needs.
             "vftableshape",
+            // `wrapmain` adds entries and a `main` name on stripped glibc 2.34+
+            // ARM and AArch64 executables.
+            "wrapmain",
         ];
 
         let agg = mode_overrides("aggressive").unwrap();

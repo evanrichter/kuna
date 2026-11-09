@@ -403,6 +403,7 @@ fn option_values_live_value_present_for_every_live_field_row() {
         // `machomain` above and the same seam: an analysis-tier gate with no
         // codegen live reader, read console-side via kuna_live_value. Default-ON.
         "elfmain",
+        "wrapmain",
         "x86listingswitch",
         // (kuna) Address-taken code function entries -- an analysis-tier gate with
         // no codegen live reader (read console-side via kuna_live_value), like

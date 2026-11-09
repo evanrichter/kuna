@@ -609,6 +609,8 @@ mod verify_rustfmtio;
 #[path = "verify_rustprobestack.rs"]
 mod verify_rustprobestack;
 
+#[path = "verify_wrapmain.rs"]
+mod verify_wrapmain;
 #[path = "verify_veneer_mode.rs"]
 mod verify_veneer_mode;
 #[path = "verify_bootstrap.rs"]

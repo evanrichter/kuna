@@ -382,6 +382,7 @@ pub fn kuna_live_value(conf: &Architecture, option: &str) -> Option<Cow<'static,
             (true, false) => "on",
             (true, true) => "lines",
         },
+        "wrapmain" => on_off(conf.analysis_wrapmain),
         "elfmain" => on_off(conf.analysis_elfmain),
         "crtnames" => match (conf.analysis_crtnames, conf.analysis_crtbehave) {
             (false, _) => "off",
