@@ -31,7 +31,7 @@ use crate::block::BlockType;
 use crate::context::{BlockId, HighVariableId, OpId, VarnodeId};
 use crate::dtype::Datatype;
 use crate::funcdata::Funcdata;
-use crate::prettyprint::{Emit, MarkupRef, SyntaxHighlight};
+use crate::prettyprint::{Emit, SyntaxHighlight};
 use crate::printc::{tokens, PrintC};
 use crate::printlanguage::OpToken;
 use crate::printlanguage::modifiers;
@@ -1993,7 +1993,10 @@ impl PrintC {
         self.emit_any_label_statement(fd, blk);
         let body = fd.sblocks_ref().block(blk).get_block(0);
         self.emit.tag_line();
-        self.emit.tag_op(self.lang().kw_while, SyntaxHighlight::KeywordColor, &MarkupRef::none());
+        // (kuna) The keyword names the branch the loop's test ends with, as a
+        // bottom-tested `while` does.
+        let markup = self.branch_markup(fd, body);
+        self.emit.tag_op(self.lang().kw_while, SyntaxHighlight::KeywordColor, &markup);
         self.emit.spaces(1, 0);
         self.context.push_mod();
         self.context.set_mod(modifiers::ONLY_BRANCH | modifiers::LOOP_CONDITION);
