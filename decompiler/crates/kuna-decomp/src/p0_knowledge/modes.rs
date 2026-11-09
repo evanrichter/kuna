@@ -674,6 +674,9 @@ mod tests {
             // Allocation recovery selects the ordinary function-lifetime stack
             // model; arbitrary stack switching remains outside that model.
             "stackalloc",
+            // `wrapmain` adds entries and a `main` name on stripped glibc 2.34+
+            // ARM and AArch64 executables.
+            "wrapmain",
         ];
 
         let agg = mode_overrides("aggressive").unwrap();
