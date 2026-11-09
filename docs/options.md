@@ -993,6 +993,9 @@ Three tiers:
 | kuna xrefs lists lhz r3,0x3268(r3) as a reference to 0x3268 in an executable linked at fixed addresses | [`regoffset`](#regoffset----pic--all-default-pic) |
 | structure field offsets show up as data references to low addresses in a firmware image | [`regoffset`](#regoffset----pic--all-default-pic) |
 | xrefs --to a low address returns hundreds of unrelated loads and stores | [`regoffset`](#regoffset----pic--all-default-pic) |
+| kuna functions on a stripped arm or aarch64 binary lists no main | [`wrapmain`](#wrapmain----on--off-default-off) |
+| a stripped mixed arm/thumb binary lists none of its own functions past _start | [`wrapmain`](#wrapmain----on--off-default-off) |
+| main is listed only as sub_<addr> on a stripped aarch64 binary | [`wrapmain`](#wrapmain----on--off-default-off) |
 | an exported function's size in kuna functions is larger than its ELF st_size | [`sizedend`](#sizedend----on--off-default-on) |
 | a function's C runs on after a call into the body of the function after it | [`sizedend`](#sizedend----on--off-default-on) |
 | a static function reached only through a pointer produces no decompiled output | [`sizedend`](#sizedend----on--off-default-on) |
@@ -3158,6 +3161,14 @@ Program-prep enablement: what is discovered, decoded, and named before any funct
 - **When to flip:** Pic (default). Use all on a kernel, boot or firmware ELF linked at or near address 0 on one of these machines when references to a low mapped address are crowded with structure-field accesses; expect to lose the references to low symbols that the compiler forms from a zero high half, and those of code that indexes a low table through a register.
 - **Where / provenance:** P1/code-data-partition · kuna · analysis-enablement · kuna-analysis-regoffset
 - **Example:** `--option regoffset all`
+
+### `wrapmain` -- on | off, default `off`
+
+- **Symptoms:** kuna functions on a stripped arm or aarch64 binary lists no main; a stripped mixed arm/thumb binary lists none of its own functions past _start; main is listed only as sub_<addr> on a stripped aarch64 binary.
+- **What it does:** Recover `main` from a glibc 2.34+ crt1 `_start` on 32-bit ARM and AArch64, which hands `__libc_start_main` the `__wrap_main` trampoline rather than `main` and computes its address from the PC. On A32 the shape is `ldr r0,[pc,#imm] ; add rX,pc,#imm ; add r0,rX,r0`, whose pool word is an offset that `armlibcmain` reads as an absolute address and refuses; on AArch64 it is `adrp x0 ; add x0,x0,#lo12`, which oracle 4 does not read because it only follows the PIE `adrp ; ldr` GOT load. A stripped image then names no `main`. On AArch64 the trampoline has no entry, so `_start`'s extent runs on into it and `main` appears only as an anonymous tail-call target. On ARM nothing reaches the trampoline at all, and when `main` is Thumb its `b` lands on a linker veneer (`ldr pc,[pc,#-4]` and a word holding `main|1`) that the Listing walk does not follow, so `main` and everything only it calls are never discovered. On, the pass decodes both shapes, anchored on the `bl` to the PLT stub named `__libc_start_main`, follows at most four direct branches and ARM long-branch veneers (`ldr pc,[pc,#-4]`, `ldr ip,[pc] ; bx ip`) to the routine they reach, lists each step as an entry and names the last `main`; `elfmain` then declares it. A trampoline that an `.eh_frame` FDE places inside `_start` (glibc's AArch64 crt1) stays there. The trampoline is followed only when it lies in the `_start` window, where glibc puts it, so a `main` crt1 passes directly is never replaced by its first branch target. The steps and `main` seed the Listing walk, and `armwalkmode` starts a Thumb `main` in Thumb, so its `blx` calls carry the walk into its A32 callees. It refuses an image that is not an executable ARM or AArch64 ELF, a Thumb `_start`, an image with no `__libc_start_main` stub, a step outside every executable section, and a `main` that already carries a function symbol, so an unstripped image is unchanged.
+- **When to flip:** Off by default. Turn on for a stripped glibc 2.34+ ARM or AArch64 executable: the tell-tale is `kuna functions` listing no `main`, `main` listed only as `sub_<addr>` on AArch64, or, on a mixed ARM/Thumb image, none of the program's own functions past crt1 being listed at all.
+- **Where / provenance:** P1/code-data-partition · kuna · correctness-fix · kuna-analysis-wrapmain
+- **Example:** `--option wrapmain on`
 
 ### `sizedend` -- on | off, default `on`
 
