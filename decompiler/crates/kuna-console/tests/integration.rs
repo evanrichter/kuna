@@ -607,6 +607,9 @@ mod verify_rustprobestack;
 #[path = "verify_operandpieces.rs"]
 mod verify_operandpieces;
 
+#[path = "verify_veneer_mode.rs"]
+mod verify_veneer_mode;
+
 #[path = "verify_bootstrap.rs"]
 mod verify_bootstrap;
 
