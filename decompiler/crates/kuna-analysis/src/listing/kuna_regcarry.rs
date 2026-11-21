@@ -63,7 +63,7 @@
 //!    is the reference its source already was;
 //!  * bitwise composition (`movk`, `ori`, `movt`) and an add narrower than the
 //!    register it lands in (RV64's `addiw`, a `w` register) are how a program
-//!    builds a number;
+//!    builds a number, except a `movt` that completes a `movw` (below);
 //!  * a constant subtracted from a carried address biases it (Swift's string
 //!    object is its literal less 0x20, `sub x8,x8,#0x20`): the address it came
 //!    from stays the reference;
@@ -94,6 +94,19 @@
 //! their PC-relative operands (`lea rip`, `adrp`) into a plain constant, so the
 //! PC is not visible, and neither ISA builds an integer from an add of two
 //! immediates.
+//!
+//! # `movw`/`movt`
+//!
+//! 32-bit ARM (A32 and Thumb-2) spells a whole address as a pair: `movw r0,
+//! #0x698; movt r0,#0x1` leaves `r0 = 0x10698`, a string. The `movw` half is
+//! often below the floor, and the `movt` composes it bitwise, so neither of the
+//! rules above files it. An instruction whose encoding is a `movw` leaves a
+//! low half, carried whatever its size; the `movt` that completes it (the half
+//! masked to 16 bits, OR a constant whose low 16 bits are clear) forms an
+//! address, a [`XrefKind::Data`] at the `movt`, when the whole value admits as
+//! any other does. Any other use of a half is a use of the constant it was
+//! before, and nothing below the floor. A `movw` not read from a little-endian
+//! code image, or in an `ET_DYN` image, leaves no half.
 //!
 //! # Where a carried value holds
 //!
@@ -152,6 +165,7 @@ struct Held {
     /// The [`Found`] `Data` row that formed it, if one did.
     formed: Option<usize>,
     loaded: bool,
+    half: bool,
 }
 
 /// What one instruction hands its fall-through: the registers, and the
@@ -182,6 +196,8 @@ pub(super) struct Machine<'a> {
     /// AArch64's code, whose `adrp` forms a page the instruction completing
     /// it supersedes.
     code: Option<PoolImage<'a>>,
+    /// 32-bit ARM's code, whose `movw` leaves a low half.
+    halves: Option<PoolImage<'a>>,
 }
 
 impl<'a> Machine<'a> {
@@ -204,6 +220,7 @@ impl<'a> Machine<'a> {
                 && file.kind() == object::ObjectKind::Dynamic
                 && !matches!(file.architecture(), object::Architecture::X86_64 | object::Architecture::Aarch64)
         });
+        let halves = code(view, &[object::Architecture::Arm]).filter(|_| !pc_only && !reg.is_big_endian());
         Some(Machine {
             big_endian: reg.is_big_endian(),
             reg,
@@ -214,7 +231,8 @@ impl<'a> Machine<'a> {
             mapped,
             pool,
             ptr,
-            code: code(view),
+            code: code(view, &[object::Architecture::Aarch64, object::Architecture::Aarch64_Ilp32]),
+            halves,
         })
     }
 
@@ -222,6 +240,30 @@ impl<'a> Machine<'a> {
     /// since `adr` to a page-aligned label lifts to the same `COPY`.
     fn is_adrp(&self, vma: u64) -> bool {
         self.code.as_ref().and_then(|c| c.bytes_at(vma, 4)).is_some_and(|b| b[3] & 0x9f == 0x90)
+    }
+
+    /// Is `op` of the instruction at `vma` a `movw`'s write of its 16-bit
+    /// immediate to a whole register, the A32 or Thumb-2 encoding there
+    /// holding that immediate?
+    fn is_movw(&self, vma: u64, op: &FullOp) -> bool {
+        let (Some(out), Some(k)) = (op.out.as_ref(), op.ins.first()) else { return false };
+        if !matches!(op.opcode, OpCode::CPUI_COPY | OpCode::CPUI_INT_ZEXT)
+            || out.size != 4
+            || !is_constant(k)
+            || k.offset > 0xffff
+            || !self.is_register(out)
+        {
+            return false;
+        }
+        let Some(b) = self.halves.as_ref().and_then(|c| c.bytes_at(vma, 4)) else { return false };
+        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let a32 = w & 0x0ff0_0000 == 0x0300_0000
+            && w >> 28 != 0xf
+            && ((w >> 4) & 0xf000) | (w & 0xfff) == k.offset as u32;
+        let (h1, h2) = (w & 0xffff, w >> 16);
+        let imm = (h1 & 0xf) << 12 | ((h1 >> 10) & 1) << 11 | ((h2 >> 12) & 7) << 8 | (h2 & 0xff);
+        let thumb = h1 & 0xfbf0 == 0xf240 && h2 & 0x8000 == 0 && imm == k.offset as u32;
+        a32 || thumb
     }
 
     fn is_register(&self, vn: &VarnodeData) -> bool {
@@ -242,10 +284,11 @@ impl<'a> Machine<'a> {
     }
 }
 
-/// An AArch64 image's executable sections, which an `adrp` is read from.
-fn code<'a>(view: &'a dyn crate::kuna_imageview::ImageView) -> Option<PoolImage<'a>> {
+/// The executable sections of an image of one of `archs`, which an `adrp` or
+/// a `movw` is read from.
+fn code<'a>(view: &'a dyn crate::kuna_imageview::ImageView, archs: &[object::Architecture]) -> Option<PoolImage<'a>> {
     use object::{Object, ObjectSection};
-    if !matches!(view.architecture(), object::Architecture::Aarch64 | object::Architecture::Aarch64_Ilp32) {
+    if !archs.contains(&view.architecture()) {
         return None;
     }
     let ranges = match view.object() {
@@ -348,6 +391,8 @@ struct Val {
     /// backwards (Swift's string object, `sub x8,x8,#0x20` before the `orr` of
     /// its discriminator), not one of its own.
     bias: bool,
+    /// A `movw`'s low half, which only a `movt` completes.
+    half: bool,
 }
 
 impl Val {
@@ -425,6 +470,9 @@ fn has_seed(m: &Machine, insn: &Insn) -> bool {
     if insn.calls {
         return false;
     }
+    if insn.ops.iter().any(|op| m.is_movw(insn.vma, op)) {
+        return true;
+    }
     let slot_load = |op: &FullOp| {
         op.opcode == OpCode::CPUI_COPY
             && op.out.as_ref().is_some_and(|o| m.is_register(o))
@@ -492,6 +540,7 @@ fn constant(vma: u64, formed: &Formed, vn: &VarnodeData) -> Val {
         base: None,
         loaded: false,
         bias: false,
+        half: false,
     }
 }
 
@@ -592,6 +641,9 @@ fn fold(op: &FullOp, a: Option<Val>, b: Option<Val>) -> Option<Val> {
         | OpCode::CPUI_INT_RIGHT
         | OpCode::CPUI_PIECE => {
             let b = b?;
+            if a.half || b.half {
+                return movt(op, out, a, b);
+            }
             let shift = |n: u64| u32::try_from(n).ok().filter(|&n| n < 64);
             let v = match op.opcode {
                 OpCode::CPUI_INT_ADD => a.v.wrapping_add(b.v),
@@ -623,10 +675,30 @@ fn fold(op: &FullOp, a: Option<Val>, b: Option<Val>) -> Option<Val> {
             };
             let (age, pc) = (a.age.max(b.age), a.pc || b.pc);
             let bias = op.opcode == OpCode::CPUI_INT_SUB && a.carried && !b.carried && !moved;
-            Some(Val { v, carried, composed, age, pc, addr, own: false, formed, base, loaded: false, bias })
+            Some(Val { v, carried, composed, age, pc, addr, own: false, formed, base, loaded: false, bias, half: false })
         }
         _ => None,
     }
+}
+
+/// What a binary `op` makes of a `movw` half: the `movt`'s mask keeps it, the
+/// `movt`'s OR of the high half completes it, and anything else reads it as
+/// the constant it was, which below the floor is nothing.
+fn movt(op: &FullOp, out: &VarnodeData, a: Val, b: Val) -> Option<Val> {
+    let (h, k) = if a.half { (a, b) } else { (b, a) };
+    let fixed = !k.carried && !k.half;
+    if op.opcode == OpCode::CPUI_INT_AND && fixed && k.v == 0xffff {
+        return Some(h);
+    }
+    if op.opcode == OpCode::CPUI_INT_OR && fixed && k.v & 0xffff == 0 && out.size == ADDR_BYTES {
+        let v = (k.v | h.v) & mask(out.size);
+        return Some(Val { v, composed: Some(out.size), own: false, formed: None, base: None, half: false, ..h });
+    }
+    if !looks_like_address(h.v) {
+        return None;
+    }
+    let plain = |x: Val| Val { half: false, ..x };
+    fold(op, Some(plain(a)), Some(plain(b)))
 }
 
 /// A reference one instruction produces, before it joins [`Tracker::found`].
@@ -693,6 +765,7 @@ impl Tracker {
                 base: None,
                 loaded: h.loaded,
                 bias: false,
+                half: h.half,
             };
             (h.off, h.size, val)
         }));
@@ -764,6 +837,7 @@ impl Tracker {
                         Some(Val::loaded(&Val { v, pc: false, addr: false, ..constant(vma, &formed, &op.ins[0]) }))
                     });
                     if let Some(v) = val.as_mut() {
+                        v.half |= !v.carried && m.is_movw(vma, op);
                         if op.opcode == OpCode::CPUI_INT_ADD {
                             pin(found, v);
                         }
@@ -814,12 +888,22 @@ impl Tracker {
         let mut held: SmallVec<[Held; MAX_TRACKED]> = SmallVec::new();
         for &(off, size, v) in &frame.regs {
             let keep = usize::from(v.age) < MAX_HOPS
-                && (v.addr || looks_like_address(v.v))
+                && (v.addr || v.half || looks_like_address(v.v))
                 && (v.carried || v.pc || !m.pc_only)
                 && !(conditional && frame.written.iter().any(|&w| overlaps(w, (off, size))));
             if keep {
                 let age = if v.carried { v.age } else { 0 };
-                held.push(Held { off, size, v: v.v, age, pc: v.pc, addr: v.addr, formed: v.formed, loaded: v.loaded });
+                held.push(Held {
+                    off,
+                    size,
+                    v: v.v,
+                    age,
+                    pc: v.pc,
+                    addr: v.addr,
+                    formed: v.formed,
+                    loaded: v.loaded,
+                    half: v.half,
+                });
             }
         }
         if held.is_empty() {
@@ -911,6 +995,7 @@ mod tests {
                 pool: None,
                 ptr: 8,
                 code: None,
+                halves: None,
             }
         }
         fn k(&self, v: u64) -> VarnodeData {
@@ -1295,5 +1380,86 @@ mod tests {
         ];
         let got = walk(&m, &[isa.set(0, 0x21000), cinc], &[]);
         assert!(got.is_empty(), "`cinc x0,x0,eq` leaves x0 or x0 + 1: {got:?}");
+    }
+
+    /// `rN`, a 32-bit ARM register.
+    fn r(isa: &Isa, n: u64) -> VarnodeData {
+        vn(&isa.r, n * 8, 4)
+    }
+
+    /// `movw rD,#imm` as A32 (`rD = imm`) or Thumb-2 (`rD = zext(imm:2)`) lifts it.
+    fn movw(isa: &Isa, d: u64, imm: u64, thumb: bool) -> Vec<FullOp> {
+        if thumb {
+            vec![op(OpCode::CPUI_INT_ZEXT, Some(r(isa, d)), vec![vn(&isa.c, imm, 2)])]
+        } else {
+            vec![op(OpCode::CPUI_COPY, Some(r(isa, d)), vec![vn(&isa.c, imm, 4)])]
+        }
+    }
+
+    /// `movt rD,#imm`: `rD = (imm << 16) | (rD & 0xffff)`.
+    fn movt(isa: &Isa, d: u64, imm: u64) -> Vec<FullOp> {
+        let (hi, lo) = (vn(&isa.u, 0x100, 4), vn(&isa.u, 0x108, 4));
+        vec![
+            op(OpCode::CPUI_INT_LEFT, Some(hi.clone()), vec![vn(&isa.c, imm, 4), vn(&isa.c, 16, 4)]),
+            op(OpCode::CPUI_INT_AND, Some(lo.clone()), vec![r(isa, d), vn(&isa.c, 0xffff, 4)]),
+            op(OpCode::CPUI_INT_OR, Some(r(isa, d)), vec![hi, lo]),
+        ]
+    }
+
+    /// `movw r0,#0x698` and `movt r0,#0x1` in A32, then `movw r0,#0x64c` in
+    /// Thumb-2, from 0x20000; the rest is padding.
+    const PAIRS: [u8; 16] = [
+        0x98, 0x06, 0x00, 0xe3, 0x01, 0x00, 0x40, 0xe3, 0x40, 0xf2, 0x4c, 0x60, 0, 0, 0, 0,
+    ];
+
+    fn arm(isa: &Isa) -> Machine<'static> {
+        let img = PoolImage::from_ranges(vec![(0x20000, 0x20010, &PAIRS[..])], 4, true).unwrap();
+        Machine { halves: Some(img), ptr: 4, ..isa.machine(false) }
+    }
+
+    /// The string `movw r0,#0x698; movt r0,#0x1` names is 0x10698, filed at the
+    /// `movt`, though its `movw` half is below the floor; Thumb-2's encoding of
+    /// the `movw` reads the same.
+    #[test]
+    fn a_movt_completing_a_movw_forms_the_address() {
+        let isa = Isa::new();
+        let m = arm(&isa);
+        let got = walk(&m, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 1)], &[]);
+        assert_eq!(got, vec![(0x20004, 0x10698, XrefKind::Data)]);
+        let mut t = Tracker::default();
+        for (vma, ops) in [(0x20008, movw(&isa, 0, 0x64c, true)), (0x2000c, movt(&isa, 0, 1))] {
+            let formed = Formed::default();
+            t.step(&m, Insn { vma, ops: &ops, fall: Some(vma + 4), branches: &[], calls: false, formed });
+        }
+        assert_eq!(t.finish(&BTreeSet::new()), vec![(0x2000c, 0x1064c, XrefKind::Data)]);
+    }
+
+    #[test]
+    fn a_half_is_only_a_movws_and_only_a_movt_completes_it() {
+        let isa = Isa::new();
+        let m = arm(&isa);
+        let unread = Machine { halves: None, ..arm(&isa) };
+        let got = walk(&unread, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 1)], &[]);
+        assert!(got.is_empty(), "no code image, no movw: {got:?}");
+        let mov = walk(&m, &[isa.set(9, 0), movw(&isa, 0, 0x698, false), movt(&isa, 0, 1)], &[]);
+        assert!(mov.is_empty(), "the word at 0x20004 is a movt, not a movw: {mov:?}");
+        let unmapped = walk(&m, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 7)], &[]);
+        assert!(unmapped.is_empty(), "0x70698 is not mapped: {unmapped:?}");
+        let add = vec![op(OpCode::CPUI_INT_ADD, Some(r(&isa, 0)), vec![r(&isa, 0), vn(&isa.c, 0x10000, 4)])];
+        let added = walk(&m, &[movw(&isa, 0, 0x698, false), add], &[]);
+        assert!(added.is_empty(), "an add to a half below the floor builds a number: {added:?}");
+        let joined = walk(&m, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 1)], &[0x20004]);
+        assert!(joined.is_empty(), "the movt is a branch target: {joined:?}");
+    }
+
+    /// A completed pair is a carried address like any other: a load through it
+    /// is a read.
+    #[test]
+    fn a_load_through_a_completed_pair_is_a_read() {
+        let isa = Isa::new();
+        let m = arm(&isa);
+        let ldr = vec![op(OpCode::CPUI_LOAD, Some(r(&isa, 1)), vec![isa.k(2), r(&isa, 0)])];
+        let got = walk(&m, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 1), ldr], &[]);
+        assert_eq!(got, vec![(0x20004, 0x10698, XrefKind::Data), (0x20008, 0x10698, XrefKind::Read)]);
     }
 }
