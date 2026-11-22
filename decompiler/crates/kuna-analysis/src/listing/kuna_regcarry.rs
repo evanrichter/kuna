@@ -242,8 +242,9 @@ impl<'a> Machine<'a> {
     }
 
     /// Is `op` of the instruction at `vma` a `movw`'s write of its 16-bit
-    /// immediate to a whole register, the A32 or Thumb-2 encoding there
-    /// holding that immediate?
+    /// immediate to a whole register, the encoding there holding that
+    /// immediate? A32 lifts it as a copy of a 4-byte constant, Thumb-2 as a
+    /// zero extension of a 2-byte one.
     fn is_movw(&self, vma: u64, op: &FullOp) -> bool {
         let (Some(out), Some(k)) = (op.out.as_ref(), op.ins.first()) else { return false };
         if !matches!(op.opcode, OpCode::CPUI_COPY | OpCode::CPUI_INT_ZEXT)
@@ -256,12 +257,18 @@ impl<'a> Machine<'a> {
         }
         let Some(b) = self.halves.as_ref().and_then(|c| c.bytes_at(vma, 4)) else { return false };
         let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let a32 = w & 0x0ff0_0000 == 0x0300_0000
+        let a32 = op.opcode == OpCode::CPUI_COPY
+            && k.size == 4
+            && w & 0x0ff0_0000 == 0x0300_0000
             && w >> 28 != 0xf
             && ((w >> 4) & 0xf000) | (w & 0xfff) == k.offset as u32;
         let (h1, h2) = (w & 0xffff, w >> 16);
         let imm = (h1 & 0xf) << 12 | ((h1 >> 10) & 1) << 11 | ((h2 >> 12) & 7) << 8 | (h2 & 0xff);
-        let thumb = h1 & 0xfbf0 == 0xf240 && h2 & 0x8000 == 0 && imm == k.offset as u32;
+        let thumb = op.opcode == OpCode::CPUI_INT_ZEXT
+            && k.size == 2
+            && h1 & 0xfbf0 == 0xf240
+            && h2 & 0x8000 == 0
+            && imm == k.offset as u32;
         a32 || thumb
     }
 
@@ -392,6 +399,9 @@ struct Val {
     bias: bool,
     /// A `movw`'s low half, which only a `movt` completes.
     half: bool,
+    /// A half this instruction masked to its low 16 bits, as a `movt` does
+    /// before the OR that completes it.
+    masked: bool,
 }
 
 impl Val {
@@ -540,6 +550,7 @@ fn constant(vma: u64, formed: &Formed, vn: &VarnodeData) -> Val {
         loaded: false,
         bias: false,
         half: false,
+        masked: false,
     }
 }
 
@@ -674,29 +685,38 @@ fn fold(op: &FullOp, a: Option<Val>, b: Option<Val>) -> Option<Val> {
             };
             let (age, pc) = (a.age.max(b.age), a.pc || b.pc);
             let bias = op.opcode == OpCode::CPUI_INT_SUB && a.carried && !b.carried && !moved;
-            Some(Val { v, carried, composed, age, pc, addr, own: false, formed, base, loaded: false, bias, half: false })
+            Some(Val { v, carried, composed, age, pc, addr, own: false, formed, base, loaded: false, bias, half: false, masked: false })
         }
         _ => None,
     }
 }
 
 /// What a binary `op` makes of a `movw` half: the `movt`'s mask keeps it, the
-/// `movt`'s OR of the high half completes it, and anything else reads it as
-/// the constant it was, which below the floor is nothing.
+/// `movt`'s OR of the high half completes the masked half, and anything else
+/// reads it as the constant it was, which below the floor is nothing.
 fn movt(op: &FullOp, out: &VarnodeData, a: Val, b: Val) -> Option<Val> {
     let (h, k) = if a.half { (a, b) } else { (b, a) };
     let fixed = !k.carried && !k.half;
     if op.opcode == OpCode::CPUI_INT_AND && fixed && k.v == 0xffff {
-        return Some(h);
+        return Some(Val { masked: true, ..h });
     }
-    if op.opcode == OpCode::CPUI_INT_OR && fixed && k.v & 0xffff == 0 && out.size == ADDR_BYTES {
+    if op.opcode == OpCode::CPUI_INT_OR && h.masked && fixed && k.v & 0xffff == 0 && out.size == ADDR_BYTES {
         let v = (k.v | h.v) & mask(out.size);
-        return Some(Val { v, composed: Some(out.size), own: false, formed: None, base: None, half: false, ..h });
+        return Some(Val {
+            v,
+            composed: Some(out.size),
+            own: false,
+            formed: None,
+            base: None,
+            half: false,
+            masked: false,
+            ..h
+        });
     }
     if !looks_like_address(h.v) {
         return None;
     }
-    let plain = |x: Val| Val { half: false, ..x };
+    let plain = |x: Val| Val { half: false, masked: false, ..x };
     fold(op, Some(plain(a)), Some(plain(b)))
 }
 
@@ -765,6 +785,7 @@ impl Tracker {
                 loaded: h.loaded,
                 bias: false,
                 half: h.half,
+                masked: false,
             };
             (h.off, h.size, val)
         }));
@@ -1449,6 +1470,38 @@ mod tests {
         assert!(added.is_empty(), "an add to a half below the floor builds a number: {added:?}");
         let joined = walk(&m, &[movw(&isa, 0, 0x698, false), movt(&isa, 0, 1)], &[0x20004]);
         assert!(joined.is_empty(), "the movt is a branch target: {joined:?}");
+    }
+
+    /// Only a half masked to 16 bits, as a `movt` masks it, completes: `movw
+    /// r0,#0x698; orr r0,r0,#0x10000` builds a number.
+    #[test]
+    fn an_orr_into_an_unmasked_half_builds_a_number() {
+        let isa = Isa::new();
+        let m = arm(&isa);
+        let orr = vec![op(OpCode::CPUI_INT_OR, Some(r(&isa, 0)), vec![r(&isa, 0), vn(&isa.c, 0x10000, 4)])];
+        let got = walk(&m, &[movw(&isa, 0, 0x698, false), orr], &[]);
+        assert!(got.is_empty(), "the orr did not mask the half: {got:?}");
+    }
+
+    /// A32 lifts its `movw` as a copy of a 4-byte constant and Thumb-2 as a
+    /// zero extension of a 2-byte one; the other lift over either encoding is
+    /// no `movw`.
+    #[test]
+    fn a_movw_is_its_encodings_own_lift() {
+        let isa = Isa::new();
+        let m = arm(&isa);
+        let pair = |vma: u64, imm, thumb| {
+            let mut t = Tracker::default();
+            for (vma, ops) in [(vma, movw(&isa, 0, imm, thumb)), (vma + 4, movt(&isa, 0, 1))] {
+                let formed = Formed::default();
+                t.step(&m, Insn { vma, ops: &ops, fall: Some(vma + 4), branches: &[], calls: false, formed });
+            }
+            t.finish(&BTreeSet::new())
+        };
+        assert_eq!(pair(0x20000, 0x698, false), vec![(0x20004, 0x10698, XrefKind::Data)]);
+        assert!(pair(0x20000, 0x698, true).is_empty(), "A32 bytes under a Thumb-2 lift");
+        assert_eq!(pair(0x20008, 0x64c, true), vec![(0x2000c, 0x1064c, XrefKind::Data)]);
+        assert!(pair(0x20008, 0x64c, false).is_empty(), "Thumb-2 bytes under an A32 lift");
     }
 
     /// A completed pair is a carried address like any other: a load through it
