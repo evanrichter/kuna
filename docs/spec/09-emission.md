@@ -53,6 +53,13 @@ uses only scope identities from the live architecture database. Scope tokens
 precede the existing symbol atom, preserving its instruction and varnode tags.
 Rust and Go output retain their own existing function-value spelling.
 
+A data global named through a SPACEBASE reference takes the qualification a
+read of it takes: `funcdata_varnode.rs (link_symbol_reference)` binds the name
+`coreaction_cleanup.rs (kuna_qualify_global_name)` gives, so a global that a
+parameter or local shadows prints `&::level` where its value prints `::level`.
+Without it, `&level` named the parameter. A function's address keeps its bare
+name for the qualification above.
+
 Typed byte-copy stores explicitly convert a pointer initializer to its declared
 pointer type when the rendered operand is not already a pointer that type accepts
 implicitly. The operand may carry the pointer bits through an unsigned integer
