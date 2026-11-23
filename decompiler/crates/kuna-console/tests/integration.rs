@@ -30,6 +30,9 @@ mod verify_fieldtokens;
 #[path = "verify_declhighs.rs"]
 mod verify_declhighs;
 
+#[path = "verify_paramsymrefs.rs"]
+mod verify_paramsymrefs;
+
 #[path = "verify_inputtypes.rs"]
 mod verify_inputtypes;
 #[path = "verify_protoclear.rs"]
