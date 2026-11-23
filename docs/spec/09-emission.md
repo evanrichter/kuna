@@ -2662,7 +2662,12 @@ emitter keeps no references. `EmitMarkup` therefore optionally records each
 token as it encodes it (`decompiler/crates/kuna-decomp/src/p9_emit/prettyprint.rs
 (EmitToken)`): its line, its column in UTF-16 code units, its kind (syntax,
 variable, value, op, funcname, type, field, comment, label), its colour and
-the `opref`/`varref` it carries. The column model is `EmitNoMarkup`'s,
+the `opref`/`varref` it carries. A declaration's name token keeps the
+declaration's `symref`, and a token that prints a parameter, in the prototype
+or the body, carries the id of the parameter's `function_parameter` Symbol as
+its `symref` (`printc.rs (resolve_parameter_ref)`); the packed encoding writes
+neither, so a caller can tell a parameter from a global printed under the same
+name. The column model is `EmitNoMarkup`'s,
 replayed: a line break fires any pending brace first and then moves to the
 current indent (or to the explicit indent of `tag_line_indent`), and every
 emitted text advances the column by its length, so a token lands exactly where

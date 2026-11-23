@@ -2355,7 +2355,10 @@ impl PrintC {
         let mut m = MarkupRef::none();
         m.opref = resolve_op_ref(fd, atom.op);
         match &atom.data {
-            crate::printlanguage::AtomData::Vn(vn_key) => m.varref = resolve_var_ref(fd, *vn_key),
+            crate::printlanguage::AtomData::Vn(vn_key) => {
+                m.varref = resolve_var_ref(fd, *vn_key);
+                m.symref = resolve_parameter_ref(fd, *vn_key);
+            }
             crate::printlanguage::AtomData::Field(ct, off) => m.field = Some((ct.get_name().to_string(), *off)),
             _ => {}
         }
@@ -3526,7 +3529,12 @@ impl PrintC {
                             self.emit.spaces(1, 0);
                         }
                         if !name.is_empty() {
-                            self.emit.tag_variable(name, SyntaxHighlight::VarColor, markup);
+                            let mut markup = markup.clone();
+                            if self.emit.emits_markup() {
+                                markup.symref =
+                                    parameter_symbol_id(fd, &param.get_address(), param.get_size());
+                            }
+                            self.emit.tag_variable(name, SyntaxHighlight::VarColor, &markup);
                         }
                         if !back.is_empty() {
                             self.emit.print(&back, SyntaxHighlight::NoColor);
@@ -9844,7 +9852,12 @@ impl PrintC {
             if !front.ends_with('*') { self.emit.spaces(1, 0); }
             self.emit.tag_variable(&name, SyntaxHighlight::VarColor, &markup);
             self.emit.print(&format!("{back} = &"), SyntaxHighlight::NoColor);
-            self.emit.tag_variable(&parameter, SyntaxHighlight::VarColor, &markup);
+            let mut target = MarkupRef::none();
+            if self.emit.emits_markup() {
+                target.symref = fd.get_func_proto().get_param(input.slot)
+                    .and_then(|p| parameter_symbol_id(fd, &p.get_address(), p.get_size()));
+            }
+            self.emit.tag_variable(&parameter, SyntaxHighlight::VarColor, &target);
             self.emit.end_var_decl(declaration);
             self.emit.print(";", SyntaxHighlight::NoColor);
         }
@@ -14922,6 +14935,34 @@ fn resolve_var_ref(fd: &Funcdata, vn_key: crate::printlanguage::IrKey) -> Option
         return None;
     }
     Some(v.get_create_index() as uintb)
+}
+
+/// (kuna) The id of the parameter Symbol whose variable the atom's varnode
+/// belongs to: the Symbol its high is linked to, when that Symbol is a
+/// `function_parameter`.  Captured into [`EmitToken::symref`]; the packed
+/// encoding does not write it.
+///
+/// [`EmitToken::symref`]: crate::prettyprint::EmitToken::symref
+fn resolve_parameter_ref(fd: &Funcdata, vn_key: crate::printlanguage::IrKey) -> Option<uintb> {
+    let vn = VarnodeId::from(slotmap::KeyData::from_ffi(vn_key));
+    let high = fd.vbank().get(vn)?.get_high()?;
+    let symbol = fd.high_bank().get(high)?.kuna_link_symbol()?;
+    let (id, category) = fd.get_scope_local()?.symbol_id_and_category(symbol);
+    (category == crate::database::symbol_category::FUNCTION_PARAMETER).then_some(id)
+}
+
+/// (kuna) The id of `fd`'s `function_parameter` Symbol stored at `addr`.
+fn parameter_symbol_id(fd: &Funcdata, addr: &Address, size: int4) -> Option<uintb> {
+    let scope = fd.get_scope_local()?;
+    scope
+        .named_symbol_storage()
+        .into_iter()
+        .find(|(symbol, at, width, _)| {
+            at == addr
+                && *width == size
+                && scope.symbol_category(*symbol) == crate::database::symbol_category::FUNCTION_PARAMETER
+        })
+        .map(|(symbol, ..)| scope.symbol_id_and_category(symbol).0)
 }
 
 /// C++ `TypeOpFloatInt2Float::absorbZext` (typeop.cc:1874): if the

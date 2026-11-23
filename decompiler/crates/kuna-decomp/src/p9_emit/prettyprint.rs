@@ -340,6 +340,8 @@ pub struct EmitToken {
     pub in_var_decl: bool,
     pub in_return_type: bool,
     pub in_proto: bool,
+    /// The Symbol id of a declaration's name token, or of the
+    /// `function_parameter` Symbol a parameter's token prints.
     pub symref: Option<uintb>,
     pub blockref: Option<int4>,
     pub type_id: Option<uintb>,
@@ -2069,6 +2071,7 @@ impl TokenSplit {
         self.hl = h;
         self.markup.varref = markup.varref;
         self.markup.opref = markup.opref;
+        self.markup.symref = markup.symref;
         self.markup.high = markup.high;
     }
     /// C++ `tagOp(name,h,o)`.
