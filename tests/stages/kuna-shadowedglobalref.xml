@@ -1,0 +1,38 @@
+<decompilertest>
+<binaryimage arch="x86:LE:64:default:gcc">
+<!--
+    A global that a parameter shadows is qualified with `::` where its address
+    is taken, as it already is where its value is read (P6
+    link_symbol_reference).  For
+
+        int level = 4;
+        int above(int level) {
+            int own = level;
+            { extern int level; return (own > level) + bump(&level); }
+        }
+
+    kuna printed `v1 = ::level < level;` but `bump(&level)`, and in C that
+    `&level` is the parameter's address.  Both forms now name the global.
+-->
+<bytechunk space="ram" offset="0x40114b" readonly="true">
+8b0783c0018907c3554889e55348
+83ec08393dae2e00000f9cc30fb6dbbf
+10404000e8d9ffffff01d8488b5df8c9
+c3
+</bytechunk>
+<symbol space="ram" offset="0x40114b" name="bump"/>
+<symbol space="ram" offset="0x401153" name="above"/>
+</binaryimage>
+<script>
+  <com>map addr r0x404010 int4 level</com>
+  <com>parse line extern int4 bump(int4 *p);</com>
+  <com>parse line extern int4 above(int4 level);</com>
+  <com>lo fu above</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="Shadowed global ref #1" min="1" max="1">::level &lt; level</stringmatch>
+<stringmatch name="Shadowed global ref #2" min="1" max="1">bump\(&amp;::level\)</stringmatch>
+<stringmatch name="Shadowed global ref #3" min="0" max="0">[^:]&amp;level</stringmatch>
+</decompilertest>
