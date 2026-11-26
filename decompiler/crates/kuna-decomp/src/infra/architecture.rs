@@ -1722,6 +1722,11 @@ pub struct Architecture {
     /// any function is decompiled; every AArch64 fold then refuses, since the
     /// shared header would include that header beside the function.
     pub kuna_stdarg_clash: Option<String>,
+    /// The return type a caller states for one function's decompiles, by the
+    /// function's entry: each drive of that function locks this output alone,
+    /// and recovers its inputs as usual. Set and cleared by that caller; see
+    /// `ConsoleProgram::decompile_with_types`.
+    pub kuna_locked_output: Option<(Address, Rc<crate::dtype::Datatype>)>,
 
     // --- kuna analysis-pass gates (per-run `--option <id> on|off`) ----------
     // One boolean per `kuna_analysis::passes` pass id; the console's
@@ -2994,6 +2999,7 @@ impl Architecture {
             kuna_prior_names: Default::default(),
             kuna_record_names: false,
             kuna_stdarg_clash: None,
+            kuna_locked_output: None,
 
             // Analysis-pass gates: placeholder values -- `Architecture::new` calls
             // `reset_defaults_internal()` below, the SINGLE source of every
