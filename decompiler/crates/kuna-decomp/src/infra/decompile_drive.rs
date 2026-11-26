@@ -2695,6 +2695,11 @@ fn decompile_func_full_with_objects_inner(
         };
     let mapped_params = mapped_params.as_slice();
     let input_hints = arch.loader_input_hints.get(&funcaddr).cloned();
+    let locked_output = arch
+        .kuna_locked_output
+        .as_ref()
+        .filter(|(at, _)| *at == funcaddr)
+        .map(|(_, ct)| std::rc::Rc::clone(ct));
     let mut attempt = |prefollowed: Option<Funcdata>,
                        unguarded: bool,
                        narrow: bool,
@@ -2783,6 +2788,15 @@ fn decompile_func_full_with_objects_inner(
         let combined_proto = crate::p4_calls::kuna_inputstorage::merge_mapped(
             pending_proto.or(recovered_proto.as_ref()), mapped_params,
         );
+        let combined_proto = match (combined_proto, &locked_output) {
+            (Some(pieces), Some(ct)) => {
+                let mut pieces = pieces.into_owned();
+                pieces.outtype = Some(std::rc::Rc::clone(ct));
+                pieces.output_storage = None;
+                Some(std::borrow::Cow::Owned(pieces))
+            }
+            (pieces, _) => pieces,
+        };
         if let Some(pieces) = combined_proto.as_deref() {
             // (ghidra-mode, Phase 4) A host-declared model rides with the
             // pieces so parameter storage is assigned under the SAME
@@ -2808,10 +2822,28 @@ fn decompile_func_full_with_objects_inner(
             let through = if image_apple { crate::kuna_mainargs::seed(arch, &mut fd, &rt.slots) } else { None };
             let stated = through.filter(|_| !rt.is_locked()).map(|through| rt.stated(through));
             let rt = stated.as_ref().unwrap_or(rt);
-            fd.apply_locked_prototype_with_model(&rt.output, None)?;
+            let mut output = rt.output.clone();
+            if let Some(ct) = &locked_output {
+                output.outtype = Some(std::rc::Rc::clone(ct));
+            }
+            fd.apply_locked_prototype_with_model(&output, None)?;
             if !rt.is_locked() {
                 fd.get_func_proto_mut().set_input_lock(false);
                 fd.kuna_set_elfmain(Some(rt.fresh()));
+            }
+        } else if let Some(ct) = &locked_output {
+            let model = fd.get_arch().bound_proto_model(&entry_addr);
+            let bound = model.is_some();
+            let output = crate::fspec::PrototypePieces {
+                name: name.to_owned(),
+                outtype: Some(std::rc::Rc::clone(ct)),
+                first_var_arg_slot: -1,
+                ..Default::default()
+            };
+            fd.apply_locked_prototype_with_model(&output, model)?;
+            fd.get_func_proto_mut().set_input_lock(false);
+            if bound || input_hints.is_some() {
+                fd.kuna_set_input_hints(input_hints.clone());
             }
         } else if let Some(model) =
             fd.get_arch().bound_proto_model(&entry_addr)
