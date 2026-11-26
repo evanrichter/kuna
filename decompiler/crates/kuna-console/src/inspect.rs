@@ -454,18 +454,22 @@ impl UseWalk {
 }
 
 /// The pointer-aligned words of the image's initialized data whose value is
-/// one of `targets`, keyed by that value: an object file's data sections, or
-/// another view's regions that hold bytes and no code. Words are read at
-/// `width` bytes and the view's byte order, as the image stores them.
+/// one of `targets`, keyed by that value: an object file's data sections and
+/// its init and fini arrays, or another view's regions that hold bytes and no
+/// code. Words are read at `width` bytes and the view's byte order, as the
+/// image stores them.
 pub fn pointer_slots(view: &dyn ImageView, width: u32, targets: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
-    use object::{Object, ObjectSection, SectionKind};
+    use object::{elf, Object, ObjectSection, SectionKind};
     let data: Vec<(u64, &[u8])> = match view.object() {
         Some(file) => file
             .sections()
             .filter(|section| {
                 matches!(
                     section.kind(),
-                    SectionKind::Data | SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel
+                    SectionKind::Data
+                        | SectionKind::ReadOnlyData
+                        | SectionKind::ReadOnlyDataWithRel
+                        | SectionKind::Elf(elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY)
                 )
             })
             .filter_map(|section| Some((section.address(), section.data().ok()?)))
