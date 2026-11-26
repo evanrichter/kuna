@@ -51,6 +51,10 @@ pub enum InputTypeOutcome {
 /// ([`ConsoleProgram::decompile_with_input_and_local_types`]).
 pub type LocalTypes<'a> = dyn FnMut(&mut Architecture, &Funcdata) -> Vec<(String, Rc<Datatype>)> + 'a;
 
+/// A decompile with stated types ([`ConsoleProgram::decompile_with_types`]):
+/// the function, the outcome of each input, of each local, and of the return.
+pub type TypedDecompile = (Funcdata, Vec<InputTypeOutcome>, Vec<InputTypeOutcome>, Option<InputTypeOutcome>);
+
 impl ConsoleProgram {
     /// Decompile `entry` with each `(storage, type)` input retyping the
     /// parameter that lives in `storage` at entry, keeping the other
@@ -106,7 +110,7 @@ impl ConsoleProgram {
         inputs: &[(Address, Rc<Datatype>)],
         output: Option<&Rc<Datatype>>,
         locals: Option<&mut LocalTypes<'_>>,
-    ) -> KunaResult<(Funcdata, Vec<InputTypeOutcome>, Vec<InputTypeOutcome>, Option<InputTypeOutcome>)> {
+    ) -> KunaResult<TypedDecompile> {
         self.arch_mut().kuna_locked_output = output.map(|ct| (entry.addr.clone(), Rc::clone(ct)));
         let result = self.decompile_inputs(entry, inputs, locals);
         self.arch_mut().kuna_locked_output = None;
