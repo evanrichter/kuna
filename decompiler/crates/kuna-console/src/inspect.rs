@@ -457,7 +457,7 @@ impl UseWalk {
 /// one of `targets`, keyed by that value: an object file's data sections, or
 /// another view's regions that hold bytes and no code. Words are read at
 /// `width` bytes and the view's byte order, as the image stores them.
-fn pointer_slots(view: &dyn ImageView, width: u32, targets: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
+pub fn pointer_slots(view: &dyn ImageView, width: u32, targets: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
     use object::{Object, ObjectSection, SectionKind};
     let data: Vec<(u64, &[u8])> = match view.object() {
         Some(file) => file
