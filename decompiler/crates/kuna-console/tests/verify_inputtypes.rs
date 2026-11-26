@@ -256,3 +256,54 @@ fn locals_are_named_in_a_pass_that_has_the_parameter_types() {
     assert!(signature(&code, "transmit").contains("Request *a0"), "in:\n{code}");
     assert!(code.contains(&format!("int4 {local};")), "in:\n{code}");
 }
+
+/// Decompile `func` with `inputs` and `output` as its return type, and return
+/// its C, the input outcomes and the output's.
+fn decompile_returning(
+    prog: &mut ConsoleProgram,
+    func: &str,
+    inputs: &[(&str, &str)],
+    output: &str,
+) -> (String, Vec<InputTypeOutcome>, Option<InputTypeOutcome>) {
+    let entry = prog.find_entry_by_name(func).expect("function in fixture");
+    let inputs: Vec<(Address, Rc<Datatype>)> =
+        inputs.iter().map(|(reg, decl)| (register(prog, reg), ctype(prog, decl))).collect();
+    let output = ctype(prog, output);
+    let (fd, outcomes, locals, output) =
+        prog.decompile_with_types(&entry, &inputs, Some(&output), None).expect("decompile succeeds");
+    assert!(locals.is_empty());
+    (print_c(prog.arch_mut(), &fd), outcomes, output)
+}
+
+#[test]
+fn a_return_type_keeps_the_recovered_parameters() {
+    let mut prog = libwire();
+    let (untyped, _) = decompile(&mut prog, "init_request", &[]);
+    let (code, outcomes, output) = decompile_returning(&mut prog, "init_request", &[], "char *");
+    assert!(outcomes.is_empty());
+    assert_eq!(output, Some(InputTypeOutcome::Applied), "in:\n{code}");
+    let before = signature(&untyped, "init_request");
+    let after = signature(&code, "init_request");
+    assert!(after.starts_with("char * init_request("), "in:\n{code}");
+    assert_eq!(after.split_once('(').unwrap().1, before.split_once('(').unwrap().1, "the parameters changed");
+}
+
+#[test]
+fn a_return_type_and_a_parameter_type_apply_together() {
+    let mut prog = libwire();
+    let (code, outcomes, output) = decompile_returning(&mut prog, "transmit", &[("RDI", "Request *")], "uint4");
+    assert_eq!(outcomes, [InputTypeOutcome::Applied], "in:\n{code}");
+    assert_eq!(output, Some(InputTypeOutcome::Applied), "in:\n{code}");
+    assert!(signature(&code, "transmit").contains("uint4 transmit(Request *a0)"), "in:\n{code}");
+}
+
+#[test]
+fn a_return_type_leaves_nothing_behind() {
+    let mut prog = libwire();
+    let funcs = ["transmit", "send_request"];
+    let before: Vec<String> = funcs.iter().map(|func| decompile(&mut prog, func, &[]).0).collect();
+    let (code, _, output) = decompile_returning(&mut prog, "transmit", &[], "char *");
+    assert_eq!(output, Some(InputTypeOutcome::Applied), "in:\n{code}");
+    let after: Vec<String> = funcs.iter().map(|func| decompile(&mut prog, func, &[]).0).collect();
+    assert_eq!(after, before, "the return type changed a later decompile");
+}

@@ -17,6 +17,10 @@
 //! That pass already has the parameter types, since a parameter's type can
 //! re-lay the locals; with both kinds of input applied, this costs one pass
 //! more.
+//!
+//! [`ConsoleProgram::decompile_with_types`] also states the return type: every
+//! pass locks the output alone, as a declared `main`'s `int` is locked, so the
+//! parameters are still recovered and retyped as above.
 
 use std::rc::Rc;
 
@@ -88,6 +92,34 @@ impl ConsoleProgram {
         locals: &mut LocalTypes<'_>,
     ) -> KunaResult<(Funcdata, Vec<InputTypeOutcome>, Vec<InputTypeOutcome>)> {
         self.decompile_inputs(entry, inputs, Some(locals))
+    }
+
+    /// [`ConsoleProgram::decompile_with_input_and_local_types`] (or, with no
+    /// `locals`, [`ConsoleProgram::decompile_with_input_types`]) that also
+    /// gives the function `output` as its return type. Each pass locks the
+    /// return alone and recovers the parameters as it would without it. The
+    /// outcome for `output` is the fourth value: rejected when the returned
+    /// function declares another return type. Nothing is left on the program.
+    pub fn decompile_with_types(
+        &mut self,
+        entry: &FunctionEntry,
+        inputs: &[(Address, Rc<Datatype>)],
+        output: Option<&Rc<Datatype>>,
+        locals: Option<&mut LocalTypes<'_>>,
+    ) -> KunaResult<(Funcdata, Vec<InputTypeOutcome>, Vec<InputTypeOutcome>, Option<InputTypeOutcome>)> {
+        self.arch_mut().kuna_locked_output = output.map(|ct| (entry.addr.clone(), Rc::clone(ct)));
+        let result = self.decompile_inputs(entry, inputs, locals);
+        self.arch_mut().kuna_locked_output = None;
+        let (fd, outcomes, local_outcomes) = result?;
+        let output = output.map(|ct| {
+            let declared = fd.get_func_proto().get_output().get_type().cloned();
+            if declared.is_some_and(|ty| same_type(&ty, ct)) {
+                InputTypeOutcome::Applied
+            } else {
+                InputTypeOutcome::Rejected("The decompile kept another return type".to_string())
+            }
+        });
+        Ok((fd, outcomes, local_outcomes, output))
     }
 
     fn decompile_inputs(
@@ -249,11 +281,12 @@ fn retype_at(arch: &Architecture, fd: &mut Funcdata, storage: &Address, ct: &Rc<
 fn has_parameter(fd: &Funcdata, storage: &Address, ct: &Rc<Datatype>) -> bool {
     let proto = fd.get_func_proto();
     (0..proto.num_params()).filter_map(|slot| proto.get_param(slot)).any(|parameter| {
-        parameter.get_address() == *storage
-            && parameter
-                .get_type()
-                .is_some_and(|ty| Rc::ptr_eq(ty, ct) || ty.compare(ct, 10).is_ok_and(|order| order == 0))
+        parameter.get_address() == *storage && parameter.get_type().is_some_and(|ty| same_type(ty, ct))
     })
+}
+
+fn same_type(ty: &Rc<Datatype>, ct: &Rc<Datatype>) -> bool {
+    Rc::ptr_eq(ty, ct) || ty.compare(ct, 10).is_ok_and(|order| order == 0)
 }
 
 /// The register `storage` names at `ct`'s width, a stack slot as its signed

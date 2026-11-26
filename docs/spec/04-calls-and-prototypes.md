@@ -1527,6 +1527,20 @@ the difference between `undefined16 main(uint4 a0, void *a1)` and
 hits an unported seam degrades gracefully — the prototype is dropped and the
 function decompiles unlocked, exactly as before.
 
+A caller of the console API may also state the return type alone for one
+function's decompile
+(`decompiler/crates/kuna-console/src/kuna_inputtypes.rs
+(ConsoleProgram::decompile_with_types)`). It sits on the architecture, keyed by
+the function's entry, for that call only
+(`decompiler/crates/kuna-decomp/src/infra/architecture.rs
+(Architecture::kuna_locked_output)`), and every drive of that entry applies it:
+over a declared or parked prototype it replaces that prototype's return type;
+with none, the drive locks the output alone and unlocks the inputs, as the
+`elfmain` seed does (01 §1.4), so the parameters are recovered (and retyped by
+the same call's input types) exactly as without it; with the `elfmain` seed, it
+replaces the seed's `int`. A drive of any other function, including a callee
+decompiled during the same call, ignores it.
+
 Locking the output is also what collapses the bogus wide return described under
 `ActionReturnRecovery` below: with no locked output, return recovery registers a
 trial for every output register the model characterizes (x86-64 SysV: `RAX` *and*

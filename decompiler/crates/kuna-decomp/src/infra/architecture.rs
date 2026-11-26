@@ -1576,6 +1576,11 @@ pub struct Architecture {
     /// naming pass hands out, because a directive batch may be replayed
     /// against it; set and cleared by that caller.
     pub kuna_record_names: bool,
+    /// The return type a caller states for one function's decompiles, by the
+    /// function's entry: each drive of that function locks this output alone,
+    /// and recovers its inputs as usual. Set and cleared by that caller; see
+    /// `ConsoleProgram::decompile_with_types`.
+    pub kuna_locked_output: Option<(Address, Rc<crate::dtype::Datatype>)>,
 
     // --- kuna analysis-pass gates (per-run `--option <id> on|off`) ----------
     // One boolean per `kuna_analysis::passes` pass id; the console's
@@ -2812,6 +2817,7 @@ impl Architecture {
             kuna_pending_proto_model: None,     // (ghidra Phase 4) staged per drive
             kuna_prior_names: Default::default(),
             kuna_record_names: false,
+            kuna_locked_output: None,
 
             // Analysis-pass gates: placeholder values -- `Architecture::new` calls
             // `reset_defaults_internal()` below, the SINGLE source of every
