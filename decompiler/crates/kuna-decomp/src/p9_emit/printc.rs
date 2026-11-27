@@ -2443,6 +2443,10 @@ impl PrintC {
                     }
                     entry.id2 = self.emit.open_paren(entry.tok.print1, 0);
                     self.emit.spaces(0, entry.tok.bump);
+                } else if std::ptr::eq(entry.tok, &tokens::POST_INCREMENT) {
+                    // (kuna) `++` is an operator token naming its op, not a bare paren.
+                    self.emit.close_paren("", entry.id2);
+                    self.emit.tag_op(entry.tok.print2, SyntaxHighlight::NoColor, &op_markup);
                 } else {
                     self.emit.close_paren(entry.tok.print2, entry.id2);
                 }
@@ -10220,7 +10224,14 @@ impl PrintC {
             return false;
         }
         self.push_op(&tokens::DEREFERENCE, Some(op_key(op)));
-        self.push_op(&tokens::POST_INCREMENT, Some(op_key(op)));
+        // (kuna) `++` names the step it stands for, the non-printing add on `ptr`.
+        let step = fd.descend_snapshot(ptr).into_iter().find(|&r| {
+            r != op
+                && fd.obank().get(r).is_some_and(|o| {
+                    o.not_printed() && matches!(o.code(), OpCode::CPUI_INT_ADD | OpCode::CPUI_PTRADD)
+                })
+        });
+        self.push_op(&tokens::POST_INCREMENT, Some(op_key(step.unwrap_or(op))));
         self.push_vn_explicit_ir(fd, arch, ptr, op);
         self.push_atom(&Atom::syntax("", TagType::BlankToken, crate::printlanguage::SyntaxHighlight::no_color));
         true
