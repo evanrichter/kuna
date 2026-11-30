@@ -2,8 +2,9 @@
 //! storage at entry, keeps the other parameters, reports one outcome per input,
 //! and leaves nothing behind for the next decompile.
 //! `decompile_with_input_and_local_types` also retypes locals by the names a
-//! pass with the parameter types printed, and widens a scalar stack local
-//! into free frame bytes.
+//! pass with the parameter types printed, widens a scalar stack local into
+//! free frame bytes, and rejects a scalar retype the returned C does not
+//! declare.
 //!
 //! The fixture `libwire_x86_64.so` is a `-O1` shared library whose functions
 //! take a `struct Request *` in `RDI` (see its `.c`); `libwire_i386.so` is its
@@ -366,4 +367,17 @@ fn a_scalar_that_would_cover_another_variable_is_rejected() {
         "{outcomes:?}"
     );
     assert_eq!(code, first, "a rejected retype changed the C");
+}
+
+#[test]
+fn a_scalar_retype_the_c_does_not_declare_is_rejected() {
+    // `sub_7110` merges the eight-byte local at stack-0xa0 with `esi`; the
+    // retype goes through, and C still declares it at eight bytes.
+    let mut prog = fixture("../../../../../tests/bug-repro/grep");
+    let (code, _, outcomes) = decompile_stack_locals(&mut prog, "sub_7110", &[("0xa0", "int4")]);
+    assert!(
+        matches!(&outcomes[..], [InputTypeOutcome::Rejected(reason)]
+            if reason == "The decompile declares the local at stack-0xa0 at 8 bytes"),
+        "{outcomes:?} in:\n{code}"
+    );
 }
