@@ -547,6 +547,10 @@ pub struct Funcdata {
     /// (kuna `libcnames`) The library name each numbered local answers to; see
     /// [`crate::kuna_libcnames::LibraryAlias`].
     kuna_library_aliases: Vec<crate::kuna_libcnames::LibraryAlias>,
+    /// The stack Symbols a caller widened to a scalar larger than the
+    /// accesses in their storage, which C declares at the Symbol's type; see
+    /// [`Self::kuna_set_widened_symbols`].
+    kuna_widened_symbols: Vec<crate::database::SymbolId>,
     /// (kuna, ghidra Phase 4) WIRE-ONLY symbols the encode-time link pass
     /// synthesized for named HighVariables the analysis deliberately left
     /// symbol-less — see [`crate::database::WireSymbol`].  They are encoded
@@ -990,6 +994,7 @@ impl Funcdata {
             kuna_name_snapshot: Vec::new(),
             kuna_directive_targets: std::collections::BTreeMap::new(),
             kuna_library_aliases: Vec::new(),
+            kuna_widened_symbols: Vec::new(),
             kuna_wire_symbols: Vec::new(),
             kuna_wrapped_wire_storage: std::collections::BTreeMap::new(),
             kuna_wire_symbol_for_high: std::collections::BTreeMap::new(),
@@ -1379,6 +1384,22 @@ impl Funcdata {
 
     pub fn set_kuna_library_aliases(&mut self, aliases: Vec<crate::kuna_libcnames::LibraryAlias>) {
         self.kuna_library_aliases = aliases;
+    }
+
+    /// The stack Symbols widened to a larger scalar; see
+    /// [`Self::kuna_set_widened_symbols`].
+    pub fn kuna_widened_symbols(&self) -> &[crate::database::SymbolId] {
+        &self.kuna_widened_symbols
+    }
+
+    /// Declare each of `symbols`, a type-locked scalar stack Symbol wider
+    /// than the accesses in its storage, at the Symbol's type. The printer
+    /// otherwise declares a local at the width of the Varnodes in it, so a
+    /// slot widened to `uint8` and read two bytes at a time prints as
+    /// `uint2`. A Symbol whose variable also lives outside its storage (a
+    /// register the stack slot was merged with) keeps that width.
+    pub fn kuna_set_widened_symbols(&mut self, symbols: Vec<crate::database::SymbolId>) {
+        self.kuna_widened_symbols = symbols;
     }
 
     /// (kuna `rustabi`) Record what a probe of `entry`'s body proved about the

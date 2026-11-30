@@ -2,11 +2,14 @@
 //! storage at entry, keeps the other parameters, reports one outcome per input,
 //! and leaves nothing behind for the next decompile.
 //! `decompile_with_input_and_local_types` also retypes locals by the names a
-//! pass with the parameter types printed.
+//! pass with the parameter types printed, and widens a scalar stack local
+//! into free frame bytes.
 //!
 //! The fixture `libwire_x86_64.so` is a `-O1` shared library whose functions
 //! take a `struct Request *` in `RDI` (see its `.c`); `libwire_i386.so` is its
 //! 32-bit build, which passes every parameter on the stack.
+//! `stackwiden_x86_64.so` reads two halfwords back from a record a callee
+//! fills.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -306,4 +309,61 @@ fn a_return_type_leaves_nothing_behind() {
     assert_eq!(output, Some(InputTypeOutcome::Applied), "in:\n{code}");
     let after: Vec<String> = funcs.iter().map(|func| decompile(&mut prog, func, &[]).0).collect();
     assert_eq!(after, before, "the return type changed a later decompile");
+}
+
+/// The local the C declares with the stack slot at `offset` from the stack
+/// pointer at entry among its storage (`// dx | stack - 0x12`).
+fn local_at(code: &str, offset: &str) -> String {
+    let slot = format!("stack - {offset}");
+    code.lines()
+        .find(|line| line.split_once(" // ").is_some_and(|(_, storage)| storage.split(" | ").any(|s| s == slot)))
+        .and_then(|line| line.split(';').next())
+        .and_then(|decl| decl.rsplit([' ', '*']).next())
+        .unwrap_or_else(|| panic!("no local at stack - {offset} in:\n{code}"))
+        .to_string()
+}
+
+/// Decompile `func` retyping the local the first pass declares at each stack
+/// offset, and return its C, the first pass's C, and the local outcomes.
+fn decompile_stack_locals(
+    prog: &mut ConsoleProgram,
+    func: &str,
+    locals: &[(&str, &str)],
+) -> (String, String, Vec<InputTypeOutcome>) {
+    let entry = prog.find_entry_by_name(func).expect("function in fixture");
+    let locals: Vec<(String, Rc<Datatype>)> =
+        locals.iter().map(|(offset, decl)| (offset.to_string(), ctype(prog, decl))).collect();
+    let mut first = String::new();
+    let mut name_locals = |arch: &mut kuna_decomp::architecture::Architecture, fd: &kuna_decomp::funcdata::Funcdata| {
+        first = print_c(arch, fd);
+        locals.iter().map(|(offset, ct)| (local_at(&first, offset), Rc::clone(ct))).collect()
+    };
+    let (fd, outcomes, local_outcomes) =
+        prog.decompile_with_input_and_local_types(&entry, &[], &mut name_locals).expect("decompile succeeds");
+    assert!(outcomes.is_empty());
+    (print_c(prog.arch_mut(), &fd), first, local_outcomes)
+}
+
+#[test]
+fn a_scalar_widens_a_stack_local_into_free_frame_bytes() {
+    let mut prog = fixture("stackwiden_x86_64.so");
+    let (code, first, outcomes) = decompile_stack_locals(&mut prog, "sum", &[("0x12", "uint8")]);
+    assert_eq!(outcomes, [InputTypeOutcome::Applied], "in:\n{code}");
+    let count = local_at(&first, "0x12");
+    assert_eq!(local_at(&code, "0x12"), count, "in:\n{code}");
+    assert!(code.contains(&format!("uint8 {count};")), "not declared at its new type in:\n{code}");
+    let tag = local_at(&first, "0x14");
+    assert_eq!(local_at(&code, "0x14"), tag, "the neighbour went in:\n{code}");
+}
+
+#[test]
+fn a_scalar_that_would_cover_another_variable_is_rejected() {
+    let mut prog = fixture("stackwiden_x86_64.so");
+    let (code, first, outcomes) = decompile_stack_locals(&mut prog, "sum", &[("0x14", "uint8")]);
+    assert!(
+        matches!(&outcomes[..], [InputTypeOutcome::Rejected(reason)]
+            if reason == "Storage is 2 bytes, the stated type is 8 and would cover another variable at stack-0x12"),
+        "{outcomes:?}"
+    );
+    assert_eq!(code, first, "a rejected retype changed the C");
 }

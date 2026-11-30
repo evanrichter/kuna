@@ -15525,7 +15525,9 @@ fn printed_integer_signedness(ct: &crate::dtype::Datatype, signed_text_byte: boo
 /// have their own declaration rules; only a whole, same-width local qualifies.
 /// A high that coalescing left without its Symbol binding qualifies only when
 /// a member is type-locked to the carried type; input, global and reference
-/// views never do.
+/// views never do. A Symbol the caller widened
+/// ([`Funcdata::kuna_set_widened_symbols`]) also qualifies when every member
+/// lies in its storage.
 fn locked_scalar_local_type(
     fd: &Funcdata,
     high: crate::context::HighVariableId,
@@ -15568,7 +15570,33 @@ fn locked_scalar_local_type(
         return None;
     }
     let representative = fd.vbank().get(decl_rep_varnode(fd, high)?)?;
-    (representative.get_size() == ty.get_size()).then_some(ty)
+    (representative.get_size() == ty.get_size() || widened_within_storage(fd, h, &ty)).then_some(ty)
+}
+
+/// Is `h` the variable of a Symbol widened to `ty`
+/// ([`Funcdata::kuna_set_widened_symbols`]), with every member inside the
+/// Symbol's storage?
+fn widened_within_storage(fd: &Funcdata, h: &crate::variable::HighVariable, ty: &crate::dtype::Datatype) -> bool {
+    let Some(symbol) = h.kuna_link_symbol().filter(|symbol| fd.kuna_widened_symbols().contains(symbol)) else {
+        return false;
+    };
+    let Some(scope) = fd.get_scope_local() else { return false };
+    let Some(start) = scope
+        .named_symbol_storage()
+        .into_iter()
+        .find(|(s, _, size, _)| *s == symbol && *size == ty.get_size())
+        .map(|(_, addr, ..)| addr)
+    else {
+        return false;
+    };
+    let Some(space) = start.get_space() else { return false };
+    (0..h.num_instances()).all(|i| {
+        fd.vbank().get(h.get_instance(i)).is_some_and(|v| {
+            let from = v.get_offset().wrapping_sub(start.get_offset());
+            std::rc::Rc::ptr_eq(v.get_space(), space)
+                && from.checked_add(v.get_size() as u64).is_some_and(|end| end <= ty.get_size() as u64)
+        })
+    })
 }
 
 /// The type the printed C declares the variable `vid` belongs to: a parameter's

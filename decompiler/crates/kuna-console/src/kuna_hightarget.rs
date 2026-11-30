@@ -370,6 +370,58 @@ fn check_stack_width(addr: &Address, widths: &[int4], ct: &Datatype) -> Result<(
     Ok(())
 }
 
+/// Refuse widening the scalar stack local `sym`, `from` bytes at `addr`, to
+/// `to` bytes unless the bytes it would take are free: below the stack
+/// pointer at entry, in no other local's storage, and in no Varnode of
+/// another variable. Bytes only a callee reaches through a pointer, and the
+/// slots of saved registers, which leave no Varnode, count as free.
+fn check_stack_room(fd: &Funcdata, sym: SymbolId, addr: &Address, from: int4, to: int4) -> Result<(), String> {
+    let Some(space) = addr.get_space() else { return Ok(()) };
+    let bits = (space.get_addr_size() * 8) as i32;
+    let signed = |offset: u64| kuna_base::address::sign_extend(offset as i64, bits - 1);
+    let start = signed(addr.get_offset());
+    if start.saturating_add(i64::from(to)) > 0 {
+        return Err(format!(
+            "Storage is {from} bytes, the stated type is {to} and runs past the stack pointer at entry"
+        ));
+    }
+    // Whether `size` bytes at `offset` reach into the bytes the local would take.
+    let overlaps = |offset: u64, size: int4| {
+        let other = signed(offset);
+        other < start + i64::from(to) && start + i64::from(from) < other + i64::from(size.max(0))
+    };
+    let name = |offset: i64| format!("stack{}0x{:x}", if offset < 0 { '-' } else { '+' }, offset.unsigned_abs());
+    let mut covered: Vec<i64> = Vec::new();
+    if let Some(scope) = fd.get_scope_local() {
+        for (other, at, size, _) in scope.named_symbol_storage() {
+            if other != sym && at.get_space().is_some_and(|s| Rc::ptr_eq(s, space)) && overlaps(at.get_offset(), size) {
+                covered.push(signed(at.get_offset()));
+            }
+        }
+    }
+    for id in fd.vbank().loc_space_ids(space) {
+        if let Some(v) = fd.vbank().get(id).filter(|v| overlaps(v.get_offset(), v.get_size())) {
+            covered.push(signed(v.get_offset()));
+        }
+    }
+    if covered.is_empty() {
+        return Ok(());
+    }
+    covered.sort_unstable();
+    covered.dedup();
+    let names: Vec<String> = covered.into_iter().map(name).collect();
+    Err(format!(
+        "Storage is {from} bytes, the stated type is {to} and would cover another variable at {}",
+        names.join(", ")
+    ))
+}
+
+/// The stack address of the local Symbol `sym`'s storage, if it lives on the
+/// stack.
+pub fn stack_address(fd: &Funcdata, sym: SymbolId) -> Option<Address> {
+    stack_storage(fd, sym).map(|(addr, _)| addr)
+}
+
 /// Independently locked locals cannot both own the same frame bytes. A single
 /// aggregate or union may describe multiple views, but two C declarations would
 /// lose the alias between their writes and reads.
@@ -433,6 +485,32 @@ pub fn apply_local(
     maxduplicates: u32,
     arch: Option<&Architecture>,
 ) -> Result<Option<SymbolId>, String> {
+    apply_local_with(fd, name, newname, retype, maxduplicates, arch, false)
+}
+
+/// [`apply_local`], except that a scalar may also widen a stack local into
+/// the frame bytes after it that nothing else uses, up to the stack pointer
+/// at entry. The printer declares such a local at its Symbol's type only once
+/// the caller lists it with [`Funcdata::kuna_set_widened_symbols`].
+pub fn apply_local_widening(
+    fd: &mut Funcdata,
+    name: &str,
+    retype: Rc<Datatype>,
+    maxduplicates: u32,
+    arch: Option<&Architecture>,
+) -> Result<Option<SymbolId>, String> {
+    apply_local_with(fd, name, "", Some(retype), maxduplicates, arch, true)
+}
+
+fn apply_local_with(
+    fd: &mut Funcdata,
+    name: &str,
+    newname: &str,
+    retype: Option<Rc<Datatype>>,
+    maxduplicates: u32,
+    arch: Option<&Architecture>,
+    widen: bool,
+) -> Result<Option<SymbolId>, String> {
     if newname != name {
         check_local_name(fd, newname)?;
     }
@@ -461,7 +539,7 @@ pub fn apply_local(
         }
         LocalTarget::Symbol(sym) => sym,
     };
-    apply_symbol(fd, sym, newname, retype).map(Some)
+    apply_symbol_with(fd, sym, newname, retype, widen).map(Some)
 }
 
 /// Apply a `name`/`type` directive to the scope Symbol `sym`: rename it to
@@ -472,6 +550,18 @@ pub(crate) fn apply_symbol(
     sym: SymbolId,
     newname: &str,
     retype: Option<Rc<Datatype>>,
+) -> Result<SymbolId, String> {
+    apply_symbol_with(fd, sym, newname, retype, false)
+}
+
+/// [`apply_symbol`]; with `widen`, a scalar may widen a stack local into free
+/// frame bytes ([`check_stack_room`]).
+fn apply_symbol_with(
+    fd: &mut Funcdata,
+    sym: SymbolId,
+    newname: &str,
+    retype: Option<Rc<Datatype>>,
+    widen: bool,
 ) -> Result<SymbolId, String> {
     let bound_size = fd
         .kuna_directive_symbols()
@@ -490,7 +580,14 @@ pub(crate) fn apply_symbol(
     }
     if let (None, Some(ct)) = (bound_size, retype.as_ref()) {
         if let Some((addr, widths)) = stack_storage(fd, sym) {
-            check_stack_width(&addr, &widths, ct)?;
+            use kuna_decomp::dtype::type_metatype::{TYPE_ARRAY, TYPE_STRUCT, TYPE_UNION};
+            let size = widths.iter().copied().max().unwrap_or(0);
+            let scalar = !matches!(ct.get_metatype(), TYPE_ARRAY | TYPE_STRUCT | TYPE_UNION);
+            if widen && scalar && ct.get_size() > size {
+                check_stack_room(fd, sym, &addr, size, ct.get_size())?;
+            } else {
+                check_stack_width(&addr, &widths, ct)?;
+            }
             check_stack_retype_overlap(fd, sym, &addr, ct.get_size())?;
         }
     }
