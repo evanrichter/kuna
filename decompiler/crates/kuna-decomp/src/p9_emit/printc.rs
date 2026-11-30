@@ -15601,7 +15601,7 @@ fn widened_within_storage(fd: &Funcdata, h: &crate::variable::HighVariable, ty: 
 
 /// The type the printed C declares the variable `vid` belongs to: a parameter's
 /// prototype type, or a local's declaration type. `None` for an expression.
-pub(crate) fn declared_variable_type(
+pub fn declared_variable_type(
     fd: &Funcdata,
     vid: crate::context::VarnodeId,
 ) -> Option<std::rc::Rc<crate::dtype::Datatype>> {

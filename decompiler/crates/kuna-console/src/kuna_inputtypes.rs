@@ -210,7 +210,7 @@ impl ConsoleProgram {
             fd = self.decompile_carried(entry, declared, &flow, fd, &params, false)?;
         }
         if retyped_locals {
-            declare_stack_locals(&mut fd, &stack_locals);
+            declare_stack_locals(self.arch(), &mut fd, &stack_locals, &mut local_outcomes);
         }
 
         for ((storage, ct), outcome) in inputs.iter().zip(outcomes.iter_mut()) {
@@ -282,25 +282,64 @@ impl ConsoleProgram {
 }
 
 /// Declare each local widened through its stack Symbol at the Symbol's type
-/// ([`Funcdata::kuna_set_widened_symbols`]).
-fn declare_stack_locals(fd: &mut Funcdata, stack_locals: &[(usize, Address, Rc<Datatype>)]) {
+/// ([`Funcdata::kuna_set_widened_symbols`]), then reject each scalar retype
+/// the returned function does not declare: the `type` directive's path can
+/// take a retype the variable never shows, as when the slot was merged with a
+/// register of another width.
+fn declare_stack_locals(
+    arch: &Architecture,
+    fd: &mut Funcdata,
+    stack_locals: &[(usize, Address, Rc<Datatype>)],
+    outcomes: &mut [InputTypeOutcome],
+) {
     use kuna_decomp::dtype::type_metatype::{TYPE_ARRAY, TYPE_STRUCT, TYPE_UNION};
     let scalar = |ct: &Rc<Datatype>| !matches!(ct.get_metatype(), TYPE_ARRAY | TYPE_STRUCT | TYPE_UNION);
     let Some(scope) = fd.get_scope_local() else { return };
     let storage = scope.named_symbol_storage();
-    // The Symbol of the returned function at each scalar local's storage, at
-    // its type's width.
-    let widened: Vec<SymbolId> = stack_locals
+    // The Symbol of the returned function at each local's storage, at its
+    // type's width.
+    let symbols: Vec<Option<SymbolId>> = stack_locals
         .iter()
-        .filter(|(_, _, ct)| scalar(ct))
-        .filter_map(|(_, at, ct)| {
+        .map(|(_, at, ct)| {
             storage
                 .iter()
                 .find(|(_, addr, size, _)| addr == at && *size == ct.get_size())
                 .map(|(symbol, ..)| *symbol)
         })
         .collect();
+    let widened: Vec<SymbolId> = stack_locals
+        .iter()
+        .zip(&symbols)
+        .filter(|((_, _, ct), _)| scalar(ct))
+        .filter_map(|(_, symbol)| *symbol)
+        .collect();
     fd.kuna_set_widened_symbols(widened);
+    for ((index, at, ct), symbol) in stack_locals.iter().zip(symbols) {
+        if !scalar(ct) || outcomes.get(*index) != Some(&InputTypeOutcome::Applied) {
+            continue;
+        }
+        let declared = symbol.map(|symbol| declared_types(fd, symbol)).unwrap_or_default();
+        let place = storage_name(arch, at, ct);
+        let reason = match declared.iter().find(|ty| !same_type(ty, ct)) {
+            // A Symbol with no variable of its own (one C reaches only by
+            // its address) has no declaration to check.
+            None => continue,
+            Some(ty) if ty.get_size() != ct.get_size() => {
+                format!("The decompile declares the local at {place} at {} bytes", ty.get_size())
+            }
+            Some(_) => format!("The decompile declares the local at {place} with another type"),
+        };
+        outcomes[*index] = InputTypeOutcome::Rejected(reason);
+    }
+}
+
+/// The type C declares each variable of the local Symbol `symbol` at.
+fn declared_types(fd: &Funcdata, symbol: SymbolId) -> Vec<Rc<Datatype>> {
+    fd.high_bank()
+        .iter()
+        .filter(|(_, h)| h.kuna_link_symbol() == Some(symbol) && h.num_instances() > 0)
+        .filter_map(|(_, h)| kuna_decomp::printc::declared_variable_type(fd, h.get_instance(0)))
+        .collect()
 }
 
 /// Retype the parameter Symbol whose storage starts at `storage`, as the
