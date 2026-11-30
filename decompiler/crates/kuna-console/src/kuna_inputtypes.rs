@@ -28,7 +28,7 @@ use kuna_base::address::Address;
 use kuna_base::error::KunaResult;
 use kuna_base::types::{int4, uint4};
 use kuna_decomp::architecture::Architecture;
-use kuna_decomp::database::symbol_category;
+use kuna_decomp::database::{symbol_category, SymbolId};
 use kuna_decomp::dtype::Datatype;
 use kuna_decomp::fspec::ParameterPieces;
 use kuna_decomp::funcdata::Funcdata;
@@ -81,7 +81,10 @@ impl ConsoleProgram {
     /// applied as the `type` directive applies `type <name> <decl>` on that
     /// output, so a register local takes a type of its own width, and a
     /// structure, union or array may grow a stack local over the frame, over
-    /// the locals beside it. The function comes back with the inputs' outcomes
+    /// the locals beside it. A scalar may also widen a stack local into the
+    /// frame bytes after it that no other variable uses
+    /// ([`crate::kuna_hightarget::apply_local_widening`]); the function then
+    /// declares it at the scalar's type. The function comes back with the inputs' outcomes
     /// and one outcome per local `locals` named, in its order. A local is
     /// rejected for the reason the directive would give, or when `locals`
     /// names it twice.
@@ -165,6 +168,9 @@ impl ConsoleProgram {
             });
         }
         let mut local_outcomes = Vec::new();
+        // Each local retyped through its stack Symbol: its index among the
+        // local outcomes, its storage and its type.
+        let mut stack_locals: Vec<(usize, Address, Rc<Datatype>)> = Vec::new();
         let mut params = Vec::new();
         let mut relaid = false;
         if let Some(locals) = locals {
@@ -182,8 +188,12 @@ impl ConsoleProgram {
                 let outcome = if named[..i].iter().any(|(earlier, _)| earlier == name) {
                     Err(format!("Another input already types {name}"))
                 } else {
-                    crate::kuna_hightarget::apply_local(&mut fd, name, "", Some(Rc::clone(ct)), maxduplicates, Some(self.arch()))
-                        .map(|_| ())
+                    crate::kuna_hightarget::apply_local_widening(&mut fd, name, Rc::clone(ct), maxduplicates, Some(self.arch()))
+                        .map(|symbol| {
+                            if let Some(at) = symbol.and_then(|symbol| crate::kuna_hightarget::stack_address(&fd, symbol)) {
+                                stack_locals.push((i, at, Rc::clone(ct)));
+                            }
+                        })
                 };
                 local_outcomes.push(match outcome {
                     Ok(()) => InputTypeOutcome::Applied,
@@ -198,6 +208,9 @@ impl ConsoleProgram {
         if !relaid || retyped_locals {
             let params = crate::kuna_paramasserts::carried(&fd, &params);
             fd = self.decompile_carried(entry, declared, &flow, fd, &params, false)?;
+        }
+        if retyped_locals {
+            declare_stack_locals(&mut fd, &stack_locals);
         }
 
         for ((storage, ct), outcome) in inputs.iter().zip(outcomes.iter_mut()) {
@@ -266,6 +279,28 @@ impl ConsoleProgram {
             None => Vec::new(),
         }
     }
+}
+
+/// Declare each local widened through its stack Symbol at the Symbol's type
+/// ([`Funcdata::kuna_set_widened_symbols`]).
+fn declare_stack_locals(fd: &mut Funcdata, stack_locals: &[(usize, Address, Rc<Datatype>)]) {
+    use kuna_decomp::dtype::type_metatype::{TYPE_ARRAY, TYPE_STRUCT, TYPE_UNION};
+    let scalar = |ct: &Rc<Datatype>| !matches!(ct.get_metatype(), TYPE_ARRAY | TYPE_STRUCT | TYPE_UNION);
+    let Some(scope) = fd.get_scope_local() else { return };
+    let storage = scope.named_symbol_storage();
+    // The Symbol of the returned function at each scalar local's storage, at
+    // its type's width.
+    let widened: Vec<SymbolId> = stack_locals
+        .iter()
+        .filter(|(_, _, ct)| scalar(ct))
+        .filter_map(|(_, at, ct)| {
+            storage
+                .iter()
+                .find(|(_, addr, size, _)| addr == at && *size == ct.get_size())
+                .map(|(symbol, ..)| *symbol)
+        })
+        .collect();
+    fd.kuna_set_widened_symbols(widened);
 }
 
 /// Retype the parameter Symbol whose storage starts at `storage`, as the
