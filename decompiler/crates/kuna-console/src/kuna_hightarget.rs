@@ -416,6 +416,30 @@ fn check_stack_room(fd: &Funcdata, sym: SymbolId, addr: &Address, from: int4, to
     ))
 }
 
+/// Refuse widening a stack local the code reads as a floating-point value,
+/// `from` bytes at `addr`, to the non-floating scalar `ct`. C reads the old
+/// bytes of a widened local through a cast, and a cast from an integer or a
+/// pointer to `float` converts the value rather than taking its bytes.
+fn check_float_widening(fd: &Funcdata, addr: &Address, from: int4, ct: &Datatype) -> Result<(), String> {
+    use kuna_decomp::dtype::type_metatype::TYPE_FLOAT;
+    let Some(space) = addr.get_space() else { return Ok(()) };
+    if ct.get_metatype() == TYPE_FLOAT {
+        return Ok(());
+    }
+    let read_as_float = fd.vbank().loc_space_ids(space).into_iter().any(|id| {
+        fd.vbank()
+            .get(id)
+            .is_some_and(|v| v.get_offset() == addr.get_offset() && v.get_type().get_metatype() == TYPE_FLOAT)
+    });
+    if read_as_float {
+        return Err(format!(
+            "Storage is {from} bytes, the stated type is {} and the code reads the storage as a floating-point value",
+            ct.get_size()
+        ));
+    }
+    Ok(())
+}
+
 /// The stack address of the local Symbol `sym`'s storage, if it lives on the
 /// stack.
 pub fn stack_address(fd: &Funcdata, sym: SymbolId) -> Option<Address> {
@@ -584,6 +608,7 @@ fn apply_symbol_with(
             let size = widths.iter().copied().max().unwrap_or(0);
             let scalar = !matches!(ct.get_metatype(), TYPE_ARRAY | TYPE_STRUCT | TYPE_UNION);
             if widen && scalar && ct.get_size() > size {
+                check_float_widening(fd, &addr, size, ct)?;
                 check_stack_room(fd, sym, &addr, size, ct.get_size())?;
             } else {
                 check_stack_width(&addr, &widths, ct)?;

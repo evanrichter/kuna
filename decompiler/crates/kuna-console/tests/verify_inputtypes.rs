@@ -9,7 +9,7 @@
 //! The fixture `libwire_x86_64.so` is a `-O1` shared library whose functions
 //! take a `struct Request *` in `RDI` (see its `.c`); `libwire_i386.so` is its
 //! 32-bit build, which passes every parameter on the stack.
-//! `stackwiden_x86_64.so` reads two halfwords back from a record a callee
+//! `stackwiden_x86_64.so` reads halfwords and a float back from records a callee
 //! fills.
 
 use std::path::PathBuf;
@@ -380,4 +380,24 @@ fn a_scalar_retype_the_c_does_not_declare_is_rejected() {
             if reason == "The decompile declares the local at stack-0xa0 at 8 bytes"),
         "{outcomes:?} in:\n{code}"
     );
+}
+
+#[test]
+fn a_float_read_widens_only_to_a_floating_type() {
+    // `level` reads the 4-byte float at stack-0x14 back from a record; the
+    // 8 bytes after it are free. C reads the old bytes of a widened local
+    // through a cast, which would convert an integer to float.
+    let mut prog = fixture("stackwiden_x86_64.so");
+    let (code, first, outcomes) = decompile_stack_locals(&mut prog, "level", &[("0x14", "uint8")]);
+    assert!(
+        matches!(&outcomes[..], [InputTypeOutcome::Rejected(reason)]
+            if reason == "Storage is 4 bytes, the stated type is 8 and the code reads the storage as a floating-point value"),
+        "{outcomes:?}"
+    );
+    assert_eq!(code, first, "a rejected retype changed the C");
+    let (code, first, outcomes) = decompile_stack_locals(&mut prog, "level", &[("0x14", "float8")]);
+    assert_eq!(outcomes, [InputTypeOutcome::Applied], "in:\n{code}");
+    let reading = local_at(&first, "0x14");
+    assert!(code.contains(&format!("float8 {reading};")), "not declared at its new type in:\n{code}");
+    assert!(code.contains(&format!("*(float4 *)&{reading}")), "the float is not read from its bytes in:\n{code}");
 }
