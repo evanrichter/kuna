@@ -48,6 +48,11 @@
 //!    x86's `call [rip+slot]` does in one instruction (GH #1376). The load
 //!    stays the read it is. The word itself is unknown: nothing composes it
 //!    into an address, and only a copy of it is still the slot's word.
+//!    Unless the slot is a literal-pool word [`super::kuna_poolref`] follows:
+//!    a pointer-width load of a read-only word that holds an address leaves
+//!    its register holding that address, carried like any other, so `ldr
+//!    r3,[pc,#k]; str r0,[r3,#4]` writes the pool's address plus 4. A call
+//!    through it is still a call through the pool word.
 //!
 //! Only a value a carried register contributed to is reported; a single
 //! instruction's own constants are [`super::xrefs`]' to report. An AArch64
@@ -116,9 +121,15 @@
 //! produces records the instructions it travelled through. Once the whole walk
 //! has drained, a reference is filed only if none of those instructions is a
 //! branch target, a switch case or a function entry — a join, where another
-//! path may hand the register a different value. Nothing is carried along a
-//! branch edge, and an instruction whose own p-code branches (ARM predication,
-//! x86 `rep`) passes on no register it writes. Past a p-code-relative label a
+//! path may hand the register a different value. A branch target is no join
+//! when every branch edge into it hands it each register its fall-through
+//! brought, with the same value, along a trail that holds: a loop whose body
+//! keeps a base it loaded before the loop (`ldr r2,[pc,#k]` then a loop of
+//! `str r3,[r2,#4]`) carries the base round its back edge. The trails are
+//! settled together, so a back edge vouches for its own loop head. A branch
+//! edge only checks what the fall-through brought; nothing it carries enters
+//! the target's evaluation. An instruction whose own p-code branches (ARM
+//! predication, x86 `rep`) passes on no register it writes. Past a p-code-relative label a
 //! value may come from either side of it (`cinc x0,x0,eq` leaves `x0` or
 //! `x0 + 1`), so nothing after one is filed.
 
@@ -126,7 +137,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use kuna_base::space::{spacetype, AddrSpace};
-use kuna_decomp::kuna_fasthash::FxBuildHasher;
+use kuna_decomp::kuna_fasthash::{FxBuildHasher, FxHashMap, FxHashSet};
 use kuna_num::opcodes::OpCode;
 use kuna_num::pcoderaw::VarnodeData;
 use smallvec::SmallVec;
@@ -166,9 +177,18 @@ struct Held {
     formed: Option<usize>,
     loaded: bool,
     half: bool,
+    slot: Option<u64>,
 }
 
-/// What one instruction hands its fall-through: the registers, and the
+impl Held {
+    /// Does `o` hold the same value as this, whatever its age?
+    fn same(&self, o: &Held) -> bool {
+        (self.off, self.size, self.v, self.addr, self.loaded, self.half, self.slot)
+            == (o.off, o.size, o.v, o.addr, o.loaded, o.half, o.slot)
+    }
+}
+
+/// What one instruction hands its fall-through or a branch target: the registers, and the
 /// instructions the oldest of them has reached so far, most recent last.
 #[derive(Debug, Clone, Default)]
 struct Carry {
@@ -326,11 +346,30 @@ fn code<'a>(view: &'a dyn crate::kuna_imageview::ImageView, archs: &[object::Arc
 #[derive(Default)]
 pub(super) struct Tracker {
     pending: HashMap<u64, Carry, FxBuildHasher>,
-    targets: HashSet<u64, FxBuildHasher>,
+    /// Each static branch target, with how many stepped edges reach it.
+    targets: FxHashMap<u64, u32>,
+    /// The switch cases: joins whatever reaches them.
+    entered: FxHashSet<u64>,
+    /// The registers each instruction of the current body was evaluated
+    /// with, from its fall-through, as a range of `body_held`.
+    body: FxHashMap<u64, (u32, u8)>,
+    body_held: Vec<Held>,
+    /// The same, kept past its body for a branch target.
+    arrived: FxHashMap<u64, Box<[Held]>>,
+    /// The branch edges into each target that handed it registers.
+    edges: FxHashMap<u64, Vec<Edge>>,
     found: Vec<Found>,
     /// Reused across evaluations, so that none allocates.
     scratch: Frame,
     hits: Vec<Hit>,
+}
+
+/// A branch edge from `from`: the registers it hands its target, and the
+/// instructions the oldest of them has reached.
+struct Edge {
+    from: u64,
+    held: Box<[Held]>,
+    trail: Box<[u64]>,
 }
 
 /// A reference that holds if none of `trail` is a join.
@@ -403,12 +442,26 @@ struct Val {
     /// A half this instruction masked to its low 16 bits, as a `movt` does
     /// before the OR that completes it.
     masked: bool,
+    /// The read-only pool word this value is a copy of: `v` is the word, and a
+    /// call through it is a call through the word, as through a
+    /// [`Val::loaded`] one.
+    slot: Option<u64>,
 }
 
 impl Val {
     /// The word a load read from the reference `at`.
     fn loaded(at: &Val) -> Val {
-        Val { composed: None, own: false, formed: None, base: None, loaded: true, ..*at }
+        Val { composed: None, own: false, formed: None, base: None, loaded: true, slot: None, ..*at }
+    }
+
+    /// The word a load read from the reference `at`: `pooled`, the address a
+    /// read-only pool word at `at` holds, when it is one; else unknown, as
+    /// [`Val::loaded`] keeps it.
+    fn word(at: &Val, pooled: Option<u64>) -> Val {
+        match pooled {
+            Some(v) => Val { v, pc: false, addr: false, loaded: false, slot: Some(at.v), ..Val::loaded(at) },
+            None => Val::loaded(at),
+        }
     }
 }
 
@@ -552,6 +605,7 @@ fn constant(vma: u64, formed: &Formed, vn: &VarnodeData) -> Val {
         bias: false,
         half: false,
         masked: false,
+        slot: None,
     }
 }
 
@@ -598,7 +652,8 @@ impl Frame {
                     }
                     let shift = if m.big_endian { end - hi } else { lo - o };
                     let v = val.v.checked_shr((8 * shift) as u32).unwrap_or(0) & mask(vn.size);
-                    Some(Val { v, composed: None, addr: val.addr && shift == 0 && vn.size >= ADDR_BYTES, ..val })
+                    let addr = val.addr && shift == 0 && vn.size >= ADDR_BYTES;
+                    Some(Val { v, composed: None, addr, slot: None, ..val })
                 })
             }
             _ => None,
@@ -632,8 +687,9 @@ fn fold(op: &FullOp, a: Option<Val>, b: Option<Val>) -> Option<Val> {
         return (op.opcode == OpCode::CPUI_COPY).then_some(a);
     }
     let resized = out.size != op.ins.first()?.size;
+    let slot = a.slot.filter(|_| op.opcode == OpCode::CPUI_COPY);
     let unary = |v: u64| {
-        Some(Val { v: v & mask(out.size), composed: if resized { None } else { a.composed }, own: false, ..a })
+        Some(Val { v: v & mask(out.size), composed: if resized { None } else { a.composed }, own: false, slot, ..a })
     };
     match op.opcode {
         OpCode::CPUI_COPY | OpCode::CPUI_INT_ZEXT | OpCode::CPUI_CAST => unary(a.v),
@@ -686,7 +742,22 @@ fn fold(op: &FullOp, a: Option<Val>, b: Option<Val>) -> Option<Val> {
             };
             let (age, pc) = (a.age.max(b.age), a.pc || b.pc);
             let bias = op.opcode == OpCode::CPUI_INT_SUB && a.carried && !b.carried && !moved;
-            Some(Val { v, carried, composed, age, pc, addr, own: false, formed, base, loaded: false, bias, half: false, masked: false })
+            Some(Val {
+                v,
+                carried,
+                composed,
+                age,
+                pc,
+                addr,
+                own: false,
+                formed,
+                base,
+                loaded: false,
+                bias,
+                half: false,
+                masked: false,
+                slot: None,
+            })
         }
         _ => None,
     }
@@ -711,6 +782,7 @@ fn movt(op: &FullOp, out: &VarnodeData, a: Val, b: Val) -> Option<Val> {
             base: None,
             half: false,
             masked: false,
+            slot: None,
             ..h
         });
     }
@@ -733,19 +805,41 @@ struct Hit {
 
 impl Tracker {
     /// Forget what is in flight: a new function body starts with nothing.
+    /// What the last body's instructions arrived with matters only where they
+    /// are branch targets.
     pub(super) fn begin_body(&mut self) {
         self.pending.clear();
+        for (at, (i, n)) in self.body.drain() {
+            if self.targets.contains_key(&at) {
+                let (i, n) = (i as usize, usize::from(n));
+                self.arrived.insert(at, self.body_held[i..i + n].into());
+            }
+        }
+        self.body_held.clear();
+    }
+
+    /// The registers `at` was evaluated with, from its fall-through.
+    fn arrived(&self, at: u64) -> Option<&[Held]> {
+        match self.body.get(&at) {
+            Some(&(i, n)) => self.body_held.get(i as usize..i as usize + usize::from(n)),
+            None => self.arrived.get(&at).map(|h| &h[..]),
+        }
     }
 
     /// Record a branch edge into `to` that the walk did not take through
     /// [`Tracker::step`] (a switch case).
     pub(super) fn enter(&mut self, to: u64) {
-        self.targets.insert(to);
+        self.entered.insert(to);
     }
 
     /// Drop what instructions the walk has since discarded contributed.
     pub(super) fn discard(&mut self, removed: &HashSet<u64>) {
         self.pending.clear();
+        self.body.retain(|at, _| !removed.contains(at));
+        self.arrived.retain(|at, _| !removed.contains(at));
+        for edges in self.edges.values_mut() {
+            edges.retain(|e| !removed.contains(&e.from));
+        }
         self.found.retain(|f| !removed.contains(&f.from));
         for f in &mut self.found {
             f.stepped.retain(|t| t.last().is_none_or(|at| !removed.contains(at)));
@@ -756,7 +850,9 @@ impl Tracker {
     /// the references only the carried registers make, and hand what it leaves
     /// on to its fall-through.
     pub(super) fn step(&mut self, m: &Machine, insn: Insn) {
-        self.targets.extend(insn.branches.iter().copied());
+        for &to in insn.branches {
+            *self.targets.entry(to).or_default() += 1;
+        }
         let carry = if self.pending.is_empty() { None } else { self.pending.remove(&insn.vma) };
         if carry.is_some() || has_seed(m, &insn) {
             self.evaluate(m, &insn, carry.unwrap_or_default());
@@ -764,8 +860,14 @@ impl Tracker {
     }
 
     fn evaluate(&mut self, m: &Machine, insn: &Insn, carry: Carry) {
-        let Tracker { pending, found, scratch: frame, hits, .. } = self;
-        let &Insn { vma, ops, fall, calls, formed, .. } = insn;
+        let Tracker { pending, found, scratch: frame, hits, body, body_held, edges, .. } = self;
+        let &Insn { vma, ops, fall, branches, calls, formed } = insn;
+        if !carry.held.is_empty() {
+            if let Ok(i) = u32::try_from(body_held.len()) {
+                body.insert(vma, (i, carry.held.len() as u8));
+                body_held.extend_from_slice(&carry.held);
+            }
+        }
         frame.vma = vma;
         frame.formed = formed;
         frame.regs.clear();
@@ -787,6 +889,7 @@ impl Tracker {
                 bias: false,
                 half: h.half,
                 masked: false,
+                slot: h.slot,
             };
             (h.off, h.size, val)
         }));
@@ -821,7 +924,8 @@ impl Tracker {
                             if let Some(t) = width.and_then(|w| m.pool?.follow(a.v, w, m.mapped)) {
                                 hits.push(Hit { to: t, kind: XrefKind::Data, age: a.age, base: None, page: false });
                             }
-                            word = (width == Some(m.ptr)).then(|| Val::loaded(&a));
+                            let pooled = width.and_then(|w| m.pool?.follow(a.v, w, m.mapped));
+                            word = (width == Some(m.ptr)).then(|| Val::word(&a, pooled));
                         }
                     }
                     if let Some(out) = op.out.as_ref().filter(|_| load) {
@@ -831,8 +935,9 @@ impl Tracker {
                 OpCode::CPUI_CALL | OpCode::CPUI_CALLIND | OpCode::CPUI_CALLOTHER => {
                     let dest = op.ins.first().filter(|_| op.opcode == OpCode::CPUI_CALLIND);
                     if let Some(d) = dest.and_then(|vn| frame.read(m, vn)) {
-                        if d.loaded && d.carried && !joined {
-                            hits.push(Hit { to: d.v, kind: XrefKind::Call, age: d.age, base: None, page: false });
+                        let slot = if d.loaded { Some(d.v) } else { d.slot };
+                        if let Some(slot) = slot.filter(|_| d.carried && !joined) {
+                            hits.push(Hit { to: slot, kind: XrefKind::Call, age: d.age, base: None, page: false });
                         }
                     }
                     if let Some(out) = &op.out {
@@ -855,7 +960,8 @@ impl Tracker {
                     let b = op.ins.get(1).and_then(|vn| frame.read(m, vn));
                     let mut val = fold(op, a, b).or_else(|| {
                         let v = m.slot(op.ins.first().filter(|_| op.opcode == OpCode::CPUI_COPY)?)?;
-                        Some(Val::loaded(&Val { v, pc: false, addr: false, ..constant(vma, &formed, &op.ins[0]) }))
+                        let at = Val { v, pc: false, addr: false, ..constant(vma, &formed, &op.ins[0]) };
+                        Some(Val::word(&at, m.pool.and_then(|p| p.follow(v, m.ptr, m.mapped))))
                     });
                     if let Some(v) = val.as_mut() {
                         v.half |= !v.carried && m.is_movw(vma, op);
@@ -905,7 +1011,6 @@ impl Tracker {
             found.push(Found { from: vma, to: h.to, kind: h.kind, trail, writeback, stepped, page: h.page, pinned: false });
         }
 
-        let Some(next) = fall else { return };
         let mut held: SmallVec<[Held; MAX_TRACKED]> = SmallVec::new();
         for &(off, size, v) in &frame.regs {
             let keep = usize::from(v.age) < MAX_HOPS
@@ -924,6 +1029,7 @@ impl Tracker {
                     formed: v.formed,
                     loaded: v.loaded,
                     half: v.half,
+                    slot: v.slot,
                 });
             }
         }
@@ -937,13 +1043,70 @@ impl Tracker {
         trail.push(vma);
         let keep = oldest.min(trail.len());
         trail.drain(..trail.len() - keep);
-        pending.entry(next).or_insert(Carry { held, trail });
+        for &to in branches {
+            let edge = Edge { from: vma, held: held[..].into(), trail: trail[..].into() };
+            edges.entry(to).or_default().push(edge);
+        }
+        let carry = Carry { held, trail };
+        if let Some(next) = fall {
+            pending.entry(next).or_insert(carry);
+        }
+    }
+
+    /// The branch targets that are no join: every edge into one hands it each
+    /// register its fall-through brought, with the same value, along a trail
+    /// that holds. A loop's head is one when the loop keeps the register. A
+    /// trail through another such target holds while that target stays one,
+    /// so a loop's back edge may vouch for its own head.
+    fn agreed(&self, funcs: &BTreeSet<u64>) -> FxHashSet<u64> {
+        let mut agreed: FxHashSet<u64> = self
+            .targets
+            .iter()
+            .filter(|&(&at, &n)| {
+                let (Some(arrived), Some(edges)) = (self.arrived(at), self.edges.get(&at)) else { return false };
+                !self.entered.contains(&at)
+                    && !funcs.contains(&at)
+                    && edges.len() == n as usize
+                    && edges.iter().all(|e| arrived.iter().all(|h| e.held.iter().any(|g| h.same(g))))
+            })
+            .map(|(&at, _)| at)
+            .collect();
+        // Each target whose edges pass through another, so that dropping one
+        // rechecks only those it vouched for.
+        let mut users: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        let mut broken = Vec::new();
+        for &at in &agreed {
+            for &t in self.edges[&at].iter().flat_map(|e| e.trail.iter()) {
+                if agreed.contains(&t) {
+                    users.entry(t).or_default().push(at);
+                } else if funcs.contains(&t) || self.entered.contains(&t) || self.targets.contains_key(&t) {
+                    broken.push(at);
+                }
+            }
+        }
+        while let Some(at) = broken.pop() {
+            if agreed.remove(&at) {
+                broken.extend(users.remove(&at).into_iter().flatten());
+            }
+        }
+        agreed
+    }
+
+    /// Does nothing else enter `trail`: no instruction on it is a function
+    /// entry, a switch case, or a branch target outside `agreed`?
+    fn holds(&self, trail: &[u64], funcs: &BTreeSet<u64>, agreed: &FxHashSet<u64>) -> bool {
+        trail.iter().all(|at| {
+            !funcs.contains(at)
+                && !self.entered.contains(at)
+                && (!self.targets.contains_key(at) || agreed.contains(at))
+        })
     }
 
     /// The references whose every carrying instruction nothing else enters, as
     /// `(from, to, kind)`.
     pub(super) fn finish(&self, funcs: &BTreeSet<u64>) -> Vec<(u64, u64, XrefKind)> {
-        let holds = |trail: &[u64]| trail.iter().all(|at| !self.targets.contains(at) && !funcs.contains(at));
+        let agreed = self.agreed(funcs);
+        let holds = |trail: &[u64]| self.holds(trail, funcs, &agreed);
         self.found
             .iter()
             .filter(|f| !f.page && !f.writeback && holds(&f.trail) && !f.stepped.iter().any(|t| holds(t)))
@@ -956,7 +1119,8 @@ impl Tracker {
     /// offset 0: the page was a step to it, and [`super::xrefs`]' own `Data` row
     /// for it names whatever datum the page happens to start with.
     pub(super) fn superseded(&self, funcs: &BTreeSet<u64>) -> Vec<(u64, u64)> {
-        let holds = |trail: &[u64]| trail.iter().all(|at| !self.targets.contains(at) && !funcs.contains(at));
+        let agreed = self.agreed(funcs);
+        let holds = |trail: &[u64]| self.holds(trail, funcs, &agreed);
         self.found
             .iter()
             .filter(|f| f.page && !f.pinned && f.stepped.iter().any(|t| holds(t)))
@@ -1288,6 +1452,88 @@ mod tests {
         assert_eq!(copied.last(), Some(&(0x2000c, 0x24010, XrefKind::Call)), "{copied:?}");
         let joined = walk(&m, &[isa.set(16, 0x24000), isa.load(16, 16, 0x10), isa.call_reg(0x20008, 16)], &[0x20008]);
         assert_eq!(joined, vec![(0x20004, 0x24010, XrefKind::Read)], "another path into the call may hold anything");
+    }
+
+    /// A literal pool at 0x24000 whose first word holds 0x21000.
+    const POOL: [u8; 16] = [0x00, 0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    fn pool() -> PoolImage<'static> {
+        PoolImage::from_ranges(vec![(0x24000, 0x24010, &POOL[..])], 8, true).unwrap()
+    }
+
+    /// `ldr x2,[pool]`: the copy of a pool word into `x2`.
+    fn ldr_pool(isa: &Isa, d: u64) -> Vec<FullOp> {
+        vec![op(OpCode::CPUI_COPY, Some(isa.x(d)), vec![isa.mem(0x24000, 8)])]
+    }
+
+    /// A register loaded from a read-only pool word holds the word's address:
+    /// a store or a load through it writes or reads there, and a call through
+    /// it is still a call through the pool word.
+    #[test]
+    fn a_base_loaded_from_a_literal_pool_is_carried() {
+        let isa = Isa::new();
+        let img = pool();
+        let m = Machine { pool: Some(&img), ..isa.machine(false) };
+        let got = walk(&m, &[ldr_pool(&isa, 2), isa.store(0, 2, 4), isa.load(1, 2, 0)], &[]);
+        assert_eq!(got, vec![(0x20004, 0x21004, XrefKind::Write), (0x20008, 0x21000, XrefKind::Read)]);
+        let got = walk(&m, &[ldr_pool(&isa, 2), isa.call_reg(0x20004, 2)], &[]);
+        assert_eq!(got, vec![(0x20004, 0x24000, XrefKind::Call)]);
+        // Through a carried base: the pool's address formed, then its word loaded.
+        let got = walk(&m, &[isa.set(16, 0x24000), isa.load(16, 16, 0), isa.load(0, 16, 8)], &[]);
+        let want = [(0x20004, 0x21000, XrefKind::Data), (0x20004, 0x24000, XrefKind::Read), (0x20008, 0x21008, XrefKind::Read)];
+        assert_eq!(got, want);
+        let unread = walk(&isa.machine(false), &[ldr_pool(&isa, 2), isa.store(0, 2, 4)], &[]);
+        assert!(unread.is_empty(), "a writable slot's word is unknown: {unread:?}");
+    }
+
+    /// One instruction at `vma`, its fall-through and its branch targets.
+    type Step = (u64, Vec<FullOp>, Option<u64>, Vec<u64>);
+
+    fn run(m: &Machine, insns: &[Step], entered: &[u64]) -> Vec<(u64, u64, XrefKind)> {
+        let mut t = Tracker::default();
+        for &at in entered {
+            t.enter(at);
+        }
+        for (vma, ops, fall, branches) in insns {
+            let insn = Insn { vma: *vma, ops, fall: *fall, branches, calls: false, formed: Formed::default() };
+            t.step(m, insn);
+        }
+        let mut out = t.finish(&BTreeSet::from([0x20000]));
+        out.sort_unstable();
+        out
+    }
+
+    /// `b.ne target`.
+    fn bne(isa: &Isa, target: u64) -> Vec<FullOp> {
+        vec![op(OpCode::CPUI_CBRANCH, None, vec![isa.mem(target, 8), isa.x(5)])]
+    }
+
+    /// A loop whose body keeps the base it loaded before the loop carries it
+    /// round its back edge, so its head is no join; one that moves the base,
+    /// or that another path enters, is one.
+    #[test]
+    fn a_loop_that_keeps_its_base_is_no_join() {
+        let isa = Isa::new();
+        let img = pool();
+        let m = Machine { pool: Some(&img), ..isa.machine(false) };
+        let lp = |body: Vec<FullOp>| -> Vec<Step> {
+            vec![
+                (0x20000, ldr_pool(&isa, 2), Some(0x20004), vec![]),
+                (0x20004, isa.store(0, 2, 4), Some(0x20008), vec![]),
+                (0x20008, body, Some(0x2000c), vec![]),
+                (0x2000c, bne(&isa, 0x20004), Some(0x20010), vec![0x20004]),
+            ]
+        };
+        let kept = run(&m, &lp(isa.add(0, 0, 1)), &[]);
+        assert_eq!(kept, vec![(0x20004, 0x21004, XrefKind::Write)]);
+        let moved = run(&m, &lp(isa.add(2, 2, 8)), &[]);
+        assert!(moved.is_empty(), "the back edge brings 0x21008: {moved:?}");
+        let mut entered = lp(isa.add(0, 0, 1));
+        entered.push((0x30000, bne(&isa, 0x20004), Some(0x30004), vec![0x20004]));
+        let got = run(&m, &entered, &[]);
+        assert!(got.is_empty(), "a path that carries nothing enters the head: {got:?}");
+        let case = run(&m, &lp(isa.add(0, 0, 1)), &[0x20004]);
+        assert!(case.is_empty(), "a switch case is a join: {case:?}");
     }
 
     /// The word a slot holds is unknown: an offset from it is no address, a
