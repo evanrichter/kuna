@@ -71,7 +71,7 @@ use kuna_sleigh::translate::register_translate_ids;
 
 use crate::entry_selector::ObjectSectionLocation;
 pub use crate::kuna_bootstrap::{Bootstrap, LanguageSource};
-pub use crate::kuna_loadmap::{LoadEntry, LoadMap, LoadRegion, RegionBytes};
+pub use crate::kuna_loadmap::{LoadEntry, LoadMap, LoadRegion, RegionBytes, VectorTable};
 pub use crate::entry_selector::{
     DataName, EntryLookupError, EntryProvenance, EntrySelector, FunctionEntry, NameSuggestion,
     ObjectLocation,
@@ -4934,6 +4934,7 @@ pub(crate) fn bootstrap_memory_map(
         word_size,
         code_space.get_highest(),
         arm32,
+        code_space.is_big_endian(),
     )
     .map_err(|e| KunaError::lowlevel(format!("memory map: {e}")))?;
     let bytes = MappedBytes::new(plan.regions)

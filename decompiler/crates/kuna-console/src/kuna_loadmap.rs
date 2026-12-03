@@ -27,6 +27,8 @@ pub struct LoadMap {
     pub regions: Vec<LoadRegion>,
     /// Addresses where code starts, each inside an executable region.
     pub entries: Vec<LoadEntry>,
+    /// Cortex-M vector tables, whose handlers seed discovery as entries do.
+    pub vector_tables: Vec<VectorTable>,
 }
 
 impl LoadMap {
@@ -44,6 +46,12 @@ impl LoadMap {
     /// Append a discovery entry to the map.
     pub fn entry(mut self, entry: LoadEntry) -> Self {
         self.entries.push(entry);
+        self
+    }
+
+    /// Append a Cortex-M vector table to the map.
+    pub fn vector_table(mut self, table: VectorTable) -> Self {
+        self.vector_tables.push(table);
         self
     }
 }
@@ -157,6 +165,40 @@ impl LoadEntry {
     /// Give the entry an explicit symbol name.
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+}
+
+/// A Cortex-M vector table: the initial stack pointer, then one handler
+/// pointer per slot. Slot 1's handler takes the CMSIS name `Reset_Handler`;
+/// another system exception's handler takes its CMSIS name, such as
+/// `NMI_Handler`, only when no other slot of any table points at it. An
+/// entry's name beats either, and the first table in the map keeps a name two
+/// tables would both give.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VectorTable {
+    /// The table's address, in a byte-backed region and aligned to 4.
+    pub address: u64,
+    /// The number of slots, counting the stack pointer's, from 2 to 512.
+    /// `None` ends the table at the first word that is neither zero nor a
+    /// Thumb pointer into an executable region, or where the lowest handler
+    /// starts.
+    pub slots: Option<u32>,
+}
+
+impl VectorTable {
+    /// A table at `address` that ends where its handlers stop.
+    pub fn new(address: u64) -> Self {
+        Self {
+            address,
+            slots: None,
+        }
+    }
+
+    /// State the table's slot count, counting the stack pointer's.
+    pub fn slots(mut self, slots: u32) -> Self {
+        self.slots = Some(slots);
         self
     }
 }

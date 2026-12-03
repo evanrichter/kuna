@@ -3469,7 +3469,7 @@ overlap in memory, none of them ending on the last byte of a 64-bit space
 (region ends are exclusive); byte-backed regions cannot be volatile; zero-filled regions
 may be marked executable (`CODE | NOLOAD`, skipped by raw call-target sweeps,
 though an entry the caller places in one is still decoded, reading zeros);
-at least one executable region is present; and at least one entry seeds discovery. All regions attach
+at least one executable region is present; and at least one entry or vector table seeds discovery. All regions attach
 to the default code space (unified-space targets; Harvard architectures with
 separate data spaces are not modeled). Addresses arrive in target address units
 and scale by the code space's word size into byte offsets (which `MappedBytes` and `ImageView` walks report);
@@ -3479,6 +3479,16 @@ regions without write access, so zero-filled RAM or ROM regions never fold to
 zero, while volatile regions mark their address ranges with `volatil` so every
 peripheral access survives. Entries carry optional names that win over
 generated `sub_<hex>` names at `read symbols`.
+On 32-bit ARM a map may also list Cortex-M vector tables, each at a 4-aligned
+address inside a byte-backed region, with an optional slot count from 2 to 512
+that must fit in the region. Each table's handlers, read by
+`decompiler/crates/kuna-analysis/src/analyzers/entry/kuna_mapvectors.rs (stated_table_handlers)`,
+become entries; a table whose slot 1 holds no Thumb pointer into an executable
+region, or a second table at the same address, is refused. Slot 1's handler is
+named `Reset_Handler`, and a handler that exactly one of the named system
+exception slots 2 to 15 points at, across every table, takes its CMSIS name
+(`NMI_Handler`, `HardFault_Handler`, ...); an entry's name, or an entry already
+using that name, wins.
 A memory-map program exposes its regions through
 `decompiler/crates/kuna-console/src/engine.rs (ConsoleProgram::image_view)` for
 the view-based reference and string queries, including
