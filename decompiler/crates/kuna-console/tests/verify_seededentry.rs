@@ -211,3 +211,52 @@ fn removing_a_discovered_function_lets_the_one_before_it_run_on() {
     assert!(prog.function_entries_canonical().iter().all(|e| e.addr.get_offset() != ARM_CALLEE));
     assert!(extent(&prog, ARM_CALLER) > ARM_CALLEE - ARM_CALLER);
 }
+
+/// [`arm_image_with_thumb`] with the Thumb caller's `bl` made a `blx` to an A32
+/// callee (`bx lr`) at 0x110.
+fn arm_image_with_thumb_blx() -> Vec<u8> {
+    let mut image = arm_image_with_thumb();
+    image[0x102..0x106].copy_from_slice(&[0x00, 0xf0, 0x06, 0xe8]);
+    image[0x110..0x114].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes());
+    image
+}
+
+/// [`thumb_image_with_arm`] with the A32 caller's `bl` made a `blx` to a Thumb
+/// callee (`bx lr`) at 0x110.
+fn thumb_image_with_arm_blx() -> Vec<u8> {
+    let mut image = thumb_image_with_arm();
+    image[0x104..0x108].copy_from_slice(&0xfa00_0001u32.to_le_bytes());
+    image[0x110..0x114].copy_from_slice(&[0x70, 0x47, 0, 0]);
+    image
+}
+
+#[test]
+fn a_seeds_mode_stops_at_a_blx() {
+    let cases = [
+        (ArmIsa::Arm, ArmIsa::Thumb, arm_image_with_thumb_blx()),
+        (ArmIsa::Thumb, ArmIsa::Arm, thumb_image_with_arm_blx()),
+    ];
+    for (isa, mode, image) in cases {
+        let mut prog = raw(&image, isa, &[0, 0x120], &[(0x100, Some(mode))]);
+        let thumb = mode == ArmIsa::Thumb;
+        assert_eq!(thumb_at(&prog, 0x100), thumb, "{isa:?}");
+        assert_eq!(thumb_at(&prog, 0x110), !thumb, "{isa:?}: the blx callee keeps the image's mode");
+        let caller = decompile(&mut prog, 0x100);
+        assert!(caller.contains("sub_110();") && decodes(&caller), "{isa:?}: {caller}");
+        assert!(decompile(&mut prog, 0x110).contains("return;"), "{isa:?}");
+    }
+}
+
+#[test]
+fn removing_a_seed_after_the_commit_restores_the_images_mode() {
+    for (isa, mode, image) in [
+        (ArmIsa::Arm, ArmIsa::Thumb, arm_image_with_thumb()),
+        (ArmIsa::Thumb, ArmIsa::Arm, thumb_image_with_arm()),
+    ] {
+        let mut prog = raw(&image, isa, &[0, 0x120], &[(0x100, Some(mode))]);
+        assert!(prog.remove_function(0x100).unwrap());
+        for at in [0x100, 0x110, 0x120] {
+            assert_eq!(thumb_at(&prog, at), isa == ArmIsa::Thumb, "{isa:?} {at:#x}");
+        }
+    }
+}
