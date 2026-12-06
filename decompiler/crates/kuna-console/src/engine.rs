@@ -31,6 +31,7 @@
 //! is precisely what `readLoaderSymbols` reads).
 
 mod lazy_inventory;
+mod kuna_seededentry;
 mod kuna_thunknames;
 mod kuna_signature_names;
 mod kuna_crtnames;
@@ -776,6 +777,9 @@ pub struct ConsoleProgram {
     /// map when it was made, keyed by the same normalized VMA as
     /// [`Self::declared_entries`] -- what [`Self::declaration_notes`] warns of.
     declared_bytes: BTreeMap<u64, crate::kuna_declaredbytes::Declaration>,
+    /// (kuna `seededentry`) The entries [`Self::seed_function`] seeded, in the
+    /// order they were seeded.
+    seeded_functions: Vec<kuna_seededentry::SeededFunction>,
     /// Changes whenever `declared_names` (it orders canonical entry names) or
     /// `declared_extents` (it sizes them) does.
     declared_revision: u64,
@@ -3375,8 +3379,9 @@ impl ConsoleProgram {
                 .collect(),
             &self.raw_excluded_spans,
         );
-        let seeds: Vec<u64> =
+        let mut seeds: Vec<u64> =
             self.pending_synthetic_entries.iter().map(|addr| addr.get_offset()).collect();
+        seeds.extend(self.seeded_vmas());
         assertion_roots.retain(|&vma| exec.iter().any(|&(lo, hi)| (lo..hi).contains(&vma)));
         let declared: Vec<u64> = declared.iter().copied()
             .filter(|&vma| exec.iter().any(|&(lo, hi)| (lo..hi).contains(&vma)))
@@ -3490,6 +3495,7 @@ impl ConsoleProgram {
         }
         let known: BTreeSet<u64> = self.pending_synthetic_entries.iter()
             .map(|addr| addr.get_offset())
+            .chain(self.seeded_vmas())
             .collect();
         for &vma in &found.entries {
             if known.contains(&vma) {
@@ -3930,6 +3936,7 @@ impl ConsoleProgram {
         self.drop_discovered_by_boundaries(&mut merged.entries);
         merged.context_paints.extend(input_context_paints);
         merged.context_paints.extend(raw_mode_paints);
+        merged.context_paints.extend(self.seeded_paints());
         self.fid_databases = std::mem::take(&mut merged.fid_databases);
         let committed = commit_analysis_output(self, &code_space, merged, zero_size_data_names);
         self.stash_float_scan();
@@ -5098,6 +5105,7 @@ fn empty_program(
         loader_max_size: 0,
         declared_names: BTreeMap::new(),
         declared_bytes: BTreeMap::new(),
+        seeded_functions: Vec::new(),
         declared_revision: 0,
         anonymous_entries: Vec::new(),
         anonymous_symbols: std::cell::OnceCell::new(),
