@@ -1,5 +1,6 @@
 //! A function entry seeded before the analysis commit starts discovery, in the
-//! mode it states, on an ELF and on a headerless image.
+//! mode it states, on an ELF and on a headerless image; `remove_function`
+//! takes a function back out.
 //!
 //! Fixture: `seededentry_le32`, a stripped ARM32 ELF whose `_start` returns at
 //! once, followed by a Thumb caller and callee and an A32 caller and callee that
@@ -185,4 +186,28 @@ fn a_headerless_seed_keeps_its_mode_past_the_images_own() {
         assert!(decompile(&mut prog, 0x110).contains("return;"), "{isa:?}");
         assert!(decompile(&mut prog, 0x120).contains("return 1;"), "{isa:?}");
     }
+}
+
+#[test]
+fn removing_a_seeded_function_restores_the_inventory_and_the_mode() {
+    let plain = elf(&[]);
+    let mut prog = elf(&[]);
+    let at = code(&prog, THUMB_CALLER);
+    prog.seed_function(at, Some(ArmIsa::Thumb)).unwrap();
+    assert!(thumb_at(&prog, THUMB_CALLER));
+    assert_eq!(extent(&prog, START), THUMB_CALLER - START);
+    assert!(prog.remove_function(THUMB_CALLER).unwrap());
+    assert_eq!(functions(&prog), functions(&plain));
+    assert!(!thumb_at(&prog, THUMB_CALLER));
+    assert!(!prog.is_declared_entry(THUMB_CALLER));
+    assert!(!prog.remove_function(THUMB_CALLER).unwrap());
+}
+
+#[test]
+fn removing_a_discovered_function_lets_the_one_before_it_run_on() {
+    let mut prog = elf(&[(ARM_CALLER, None)]);
+    assert!(prog.remove_function(ARM_CALLEE).unwrap());
+    assert!(!listed(&prog, ARM_CALLEE));
+    assert!(prog.function_entries_canonical().iter().all(|e| e.addr.get_offset() != ARM_CALLEE));
+    assert!(extent(&prog, ARM_CALLER) > ARM_CALLEE - ARM_CALLER);
 }

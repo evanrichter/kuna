@@ -9407,8 +9407,10 @@ branches and mode-keeping `bl` calls, since the decompiler reads `TMode` per
 address and no flow carries it. The paints are written at once, so discovery
 decodes the seeded code in its mode, and replayed after the commit's
 `input_isa` replay, which would otherwise repaint a headerless image's whole
-mode over them.
-With nothing seeded, no result changes.
+mode over them. `remove_function` is the inverse: it removes the function's
+symbol, every inventory name at its entry, the declaration's extent, name and
+byte records, and a seed with its paints, restoring the mode those paints
+covered. With nothing seeded, no result changes.
 
 (kuna) **On an MS-DOS executable the sweep keeps only the calls a DOS program
 can make** (`mzsweep`, always on;
