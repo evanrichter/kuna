@@ -39,6 +39,9 @@
 //! on the words it touches; the database exposes no way to clear it, so a later
 //! point-form `set_variable` over the same range stops at the seed's split
 //! points rather than the next real change point.
+//!
+//! [`entry_mode_flow`] runs the same walk in either mode, for a function entry a
+//! caller declares with its mode (`ConsoleProgram::seed_function`).
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -60,7 +63,7 @@ const TMODE: &[u8] = b"TMode";
 /// What the walk found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EntryThumbFlow {
-    /// The merged, bounded `TMode=1` ranges the walk decoded.
+    /// The merged, bounded `TMode` ranges the walk decoded.
     pub paints: Vec<ContextPaint>,
     /// The walk stopped at [`MAX_INSTRUCTIONS`] with work remaining.
     pub truncated: bool,
@@ -77,6 +80,20 @@ pub fn entry_thumb_flow(
     entry: u64,
     noreturn: &[u64],
 ) -> KunaResult<EntryThumbFlow> {
+    entry_mode_flow(arch, code_space, ranges, entry, true, noreturn)
+}
+
+/// [`entry_thumb_flow`] in either mode: the walk decodes as Thumb when `thumb`
+/// holds and as A32 otherwise, and reports `TMode` paints of that value.
+pub fn entry_mode_flow(
+    arch: &Architecture,
+    code_space: &Rc<AddrSpace>,
+    ranges: &[(u64, u64)],
+    entry: u64,
+    thumb: bool,
+    noreturn: &[u64],
+) -> KunaResult<EntryThumbFlow> {
+    let mode = u32::from(thumb);
     let mut ranges: Vec<(u64, u64)> = ranges
         .iter()
         .filter_map(|&(start, size)| {
@@ -116,7 +133,7 @@ pub fn entry_thumb_flow(
         .iter()
         .try_for_each(|&(start, end)| {
             arch.with_context_db_mut(|db| {
-                db.set_variable_region(TMODE, &addr_at(start), &addr_at(end), 1)
+                db.set_variable_region(TMODE, &addr_at(start), &addr_at(end), mode)
             })
         })
         .map(|()| {
@@ -141,7 +158,7 @@ pub fn entry_thumb_flow(
     Ok(EntryThumbFlow {
         paints: painted
             .into_iter()
-            .map(|(addr, end)| ContextPaint { addr, end: Some(end), var: "TMode", value: 1 })
+            .map(|(addr, end)| ContextPaint { addr, end: Some(end), var: "TMode", value: mode })
             .collect(),
         truncated,
     })
@@ -229,7 +246,7 @@ fn walk_from_entry(
 /// `(start, end, value)` runs, so the seed can be undone exactly rather than
 /// flattened to whatever held at the range start. `None` when the active
 /// language registers no `TMode` at all.
-fn context_runs(
+pub fn context_runs(
     arch: &Architecture,
     code_space: &Rc<AddrSpace>,
     start: u64,
@@ -254,8 +271,8 @@ fn context_runs(
     Some(runs)
 }
 
-/// A direct Thumb `BL` keeps the callee in Thumb state; `BLX` interworks to
-/// A32. The shipped ARM language spells both as their own mnemonics, so the
+/// A direct `BL` keeps the callee in the caller's state; `BLX` interworks to
+/// the other. The shipped ARM language spells both as their own mnemonics, so the
 /// mnemonic is the encoding's own statement of which one it is.
 fn is_mode_preserving_call(
     translate: &dyn kuna_sleigh::translate::Translate,

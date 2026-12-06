@@ -9392,6 +9392,24 @@ reaches and no seed names stays undiscovered, and `--define-function` remains
 the way to assert it. Raw-container only, so every object-format result is
 byte-identical.
 
+(kuna) **A library caller can seed discovery with function entries of its own**
+(`seededentry`, API only;
+`decompiler/crates/kuna-console/src/engine/kuna_seededentry.rs (seed_function)`).
+A declaration (`declare_function`, `--define-function`) lists a function but
+starts no discovery: the object walk's roots are the load-time oracles, and the
+raw sweep seeds only from `--entry`. An entry seeded before the analysis commit
+is declared, joins the object walk's roots, and joins the raw sweep's seeds, so
+the functions it calls are found. On 32-bit ARM a seed may state its mode. The
+entry-reachable walk of `entrythumbflow`, run in that mode
+(`decompiler/crates/kuna-analysis/src/listing/kuna_entrythumbflow.rs (entry_mode_flow)`),
+paints exactly the instructions it reaches through fall-through, direct
+branches and mode-keeping `bl` calls, since the decompiler reads `TMode` per
+address and no flow carries it. The paints are written at once, so discovery
+decodes the seeded code in its mode, and replayed after the commit's
+`input_isa` replay, which would otherwise repaint a headerless image's whole
+mode over them.
+With nothing seeded, no result changes.
+
 (kuna) **On an MS-DOS executable the sweep keeps only the calls a DOS program
 can make** (`mzsweep`, always on;
 `decompiler/crates/kuna-analysis/src/listing/kuna_mzsweep.rs (MzEvidence)`). An

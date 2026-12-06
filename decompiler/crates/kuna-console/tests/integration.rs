@@ -157,6 +157,8 @@ mod verify_dataorg_sizes;
 
 #[path = "verify_declared_entry_batch.rs"]
 mod verify_declared_entry_batch;
+#[path = "verify_seededentry.rs"]
+mod verify_seededentry;
 
 #[path = "verify_declared_vars.rs"]
 mod verify_declared_vars;

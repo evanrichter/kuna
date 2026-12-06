@@ -870,6 +870,11 @@ pub fn run_listing_consumers_replaying_observed(
         return Vec::new();
     }
     let mut seeds = listing_seeds_for_language(&file, bytes, Some(arch.get_description()));
+    if !arch.kuna_seeded_entries.is_empty() {
+        seeds.extend(arch.kuna_seeded_entries.iter().copied());
+        seeds.sort_unstable();
+        seeds.dedup();
+    }
     let mut vouched: std::collections::BTreeSet<u64> = seeds.iter().copied().collect();
     vouched.extend(cold_entries.iter().copied());
     // (kuna) The fast inventory walk leaves out the functions a Go pclntab
