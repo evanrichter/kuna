@@ -3875,6 +3875,36 @@ impl Architecture {
         }
     }
 
+    /// (kuna) Clear the prototype parked on the FunctionSymbol at `addr`, in
+    /// whatever scope it lives (`find_function_across_scopes`): the undo of
+    /// [`Self::set_function_prototype_pieces_at`] (and of prototypes parked by
+    /// name, Go DWARF, or library tables). Clears the symbol's parked pieces
+    /// and tied Go authorities, drops any deferred ARM VFP float library
+    /// prototype for that symbol, and invalidates the callee-prototype snapshot
+    /// (`Database::kuna_generation`) along with prototype-dependent callee
+    /// caches (`kuna_callee_forward_cache`, `kuna_callee_purge`). Separate
+    /// calling-convention overrides (`set_explicit_prototype_model_at`),
+    /// prototype-bearing `Symbol::dtype`, and console pending prototypes are
+    /// unaffected. A silent no-op when no FunctionSymbol starts at `addr`.
+    pub fn clear_function_prototype_pieces_at(&mut self, addr: &Address) {
+        if let Some((sid, _)) = self.symboltab.find_function_across_scopes(addr) {
+            self.symboltab.clear_function_proto_pieces(sid);
+            self.kuna_callee_forward_cache.clear();
+            self.kuna_callee_purge.get_mut().forget_walks();
+            if !self.arm_float_library_prototypes.is_empty() {
+                let global = self.symboltab.get_global_scope();
+                let symboltab = &self.symboltab;
+                self.arm_float_library_prototypes.retain(|(at, pieces)| {
+                    let target = match at {
+                        Some(a) => symboltab.find_function_across_scopes(a).map(|(s, _)| s),
+                        None => global.and_then(|g| symboltab.query_function_by_name(g, &pieces.name)),
+                    };
+                    target != Some(sid)
+                });
+            }
+        }
+    }
+
     /// Commit a Go DWARF declaration and its verified input roles as one symbol record.
     pub fn set_go_dwarf_prototype_at(
         &mut self,

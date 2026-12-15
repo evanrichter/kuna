@@ -3044,6 +3044,20 @@ path only when it resolves and nothing of that name exists, and never errors.
 The same resolution serves the cross-function `param <func>::<i>` /
 `return <func>::<storage>` qualifier.
 
+(kuna) **Withdrawing a parked prototype.** A library caller that needs to take
+back a parked prototype undoes it through
+`decompiler/crates/kuna-decomp/src/infra/architecture.rs (Architecture::clear_function_prototype_pieces_at)`
+→ `decompiler/crates/kuna-decomp/src/p0_knowledge/database.rs (Database::clear_function_proto_pieces)`,
+which clears the symbol's parked pieces (and any Go DWARF input or
+pointer-receiver authority tied to them), drops any deferred ARM VFP float
+library prototype for that symbol, clears prototype-dependent callee caches
+(`kuna_callee_forward_cache` and `kuna_callee_purge` walks), and bumps
+`Database::kuna_gen` so the next `build_arch_handle_for_entry` rebuilds the
+callee-prototype snapshot; clearing an address where no function starts is a
+silent no-op and leaves the generation unchanged. Orthogonal state — explicit
+calling-convention overrides, prototype-bearing `Symbol::dtype`, and console
+`pending_prototypes` — is unaffected.
+
 (kuna) **A by-address selection installs its own symbol, so a directive can name
 it.** `load addr <vma>` builds the `Funcdata` and follows flow from an address
 without installing a `FunctionSymbol` there (the symbol-table `addFunction` is a

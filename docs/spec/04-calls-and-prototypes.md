@@ -1599,7 +1599,17 @@ that machinery.
   gets a locked copy re-built from the pieces parked on its global symbol
   (`decompiler/crates/kuna-decomp/src/infra/architecture.rs
   (Architecture::callee_proto_pieces)`); everything else gets the
-  called-function evaluation model with a void internal store. (kuna) A
+  called-function evaluation model with a void internal store. (kuna) Parked
+  prototype pieces — whether installed via `Architecture::set_function_prototype_pieces_at`,
+  `Architecture::set_function_prototype_pieces`, `Architecture::set_go_dwarf_prototype_at`,
+  `Database::set_function_proto_pieces`, or load-time library/DWARF passes — can
+  be withdrawn with `decompiler/crates/kuna-decomp/src/infra/architecture.rs
+  (Architecture::clear_function_prototype_pieces_at)` /
+  `decompiler/crates/kuna-decomp/src/p0_knowledge/database.rs
+  (Database::clear_function_proto_pieces)`, returning both the function and its
+  callers to model-driven recovery on subsequent decompiles (unless a separate
+  prototype-bearing `Symbol::dtype` or console `pending_prototypes` override
+  remains attached). (kuna) A
   callee whose parked pieces contain *only* custom return storage — what the
   console `map return` plants — keeps model-driven input recovery and locks
   just the output on top. (kuna) The parked pieces describe *types*, and
