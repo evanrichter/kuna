@@ -22,6 +22,9 @@ fn raw(line: usize, col: usize, text: &str, kind: TokenKind) -> EmitToken {
         comment: None,
         field: None,
         high: None,
+        groups_opened: 0,
+        groups_closed: 0,
+        break_before: None,
     }
 }
 
@@ -94,7 +97,14 @@ fn a_cookie_rewrite_moves_the_literal_onto_the_return_line() {
     let mut tokens = vec![
         raw(4, 2, "v1", TokenKind::Variable),
         raw(4, 5, "=", TokenKind::Op),
-        EmitToken { opref: Some(9), color: SyntaxHighlight::ConstColor, ..raw(4, 7, "0", TokenKind::Value) },
+        EmitToken {
+            opref: Some(9),
+            color: SyntaxHighlight::ConstColor,
+            groups_opened: 2,
+            groups_closed: 1,
+            break_before: Some(TokenBreak { spaces: 1, bump: 5 }),
+            ..raw(4, 7, "0", TokenKind::Value)
+        },
         raw(4, 8, ";", TokenKind::Syntax),
         raw(5, 2, "check", TokenKind::FuncName),
         raw(5, 7, "(", TokenKind::Syntax),
@@ -124,6 +134,18 @@ fn a_cookie_rewrite_moves_the_literal_onto_the_return_line() {
     );
     let literal = &tokens[4];
     assert_eq!((literal.kind, literal.opref), (TokenKind::Value, Some(9)));
+    let rewritten: Vec<(u16, u16, Option<TokenBreak>)> = tokens[3..6]
+        .iter()
+        .map(|t| (t.groups_opened, t.groups_closed, t.break_before))
+        .collect();
+    assert_eq!(
+        rewritten,
+        vec![
+            (1, 0, None),
+            (0, 0, Some(TokenBreak { spaces: 1, bump: 0 })),
+            (0, 1, None),
+        ]
+    );
 }
 
 /// The text rule rewrites only a return line reading exactly `return <v>;`, so

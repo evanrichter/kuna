@@ -15,7 +15,7 @@ use kuna_num::opcodes::OpCode;
 
 use crate::decompile_drive::VarInfo;
 use crate::funcdata::Funcdata;
-use crate::prettyprint::{EmitToken, SyntaxHighlight, TokenKind};
+use crate::prettyprint::{EmitToken, SyntaxHighlight, TokenBreak, TokenKind};
 
 /// One token of the `code` a surface reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,13 +87,25 @@ pub fn apply_cookie_rewrites(tokens: &mut Vec<EmitToken>, rewrites: &[CookieRewr
                 comment: None,
                 field: None,
                 high: None,
+                groups_opened: 0,
+                groups_closed: 0,
+                break_before: None,
                 ..keyword.clone()
             });
         tokens.retain(|t| t.line != rw.assignment_line && t.line != rw.return_line);
         keyword.col = rw.indent;
+        keyword.groups_opened = 1;
+        keyword.groups_closed = 0;
+        keyword.break_before = None;
         value.line = rw.return_line;
         value.col = rw.indent + 7;
+        value.groups_opened = 0;
+        value.groups_closed = 0;
+        value.break_before = Some(TokenBreak { spaces: 1, bump: 0 });
         semi.col = rw.indent + 8;
+        semi.groups_opened = 0;
+        semi.groups_closed = 1;
+        semi.break_before = None;
         let at = tokens.iter().position(|t| t.line > rw.return_line).unwrap_or(tokens.len());
         tokens.splice(at..at, [keyword, value, semi]);
     }

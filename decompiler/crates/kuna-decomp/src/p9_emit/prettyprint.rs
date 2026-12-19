@@ -321,6 +321,15 @@ impl CommentKind {
     }
 }
 
+/// A soft line-break opportunity emitted by [`Emit::spaces`] immediately
+/// before a captured [`EmitToken`]: `spaces` blanks when kept on one line,
+/// or a line break with `bump` extra spaces of indentation when broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBreak {
+    pub spaces: int4,
+    pub bump: int4,
+}
+
 /// One non-blank token of the markup stream, placed where the plain-text
 /// emitter puts the same text: `line` counts line breaks from the start of the
 /// document, `col` is in UTF-16 code units, and surrounding spaces are trimmed.
@@ -365,6 +374,17 @@ pub struct EmitToken {
     /// the `Funcdata` the tokens were printed from; `None` on every other
     /// token, so a use of the variable in the body carries none.
     pub high: Option<crate::context::HighVariableId>,
+    /// Formatting groups opened before this token on its line (`open_group`,
+    /// `open_paren`, `begin_func_proto`, `begin_return_type`,
+    /// `begin_var_decl`, `begin_statement`), with empty groups elided.
+    pub groups_opened: u16,
+    /// Formatting groups closed after this token on its line (`close_group`,
+    /// `close_paren`, `end_func_proto`, `end_return_type`, `end_var_decl`,
+    /// `end_statement`, plus any groups remaining open when the line ends).
+    pub groups_closed: u16,
+    /// Soft line-break opportunity emitted by [`Emit::spaces`] since the
+    /// previous token on the same line; `None` on the first token of a line.
+    pub break_before: Option<TokenBreak>,
 }
 
 /// The column model of [`EmitNoMarkup`] replayed beside [`EmitMarkup`]: a line
@@ -377,12 +397,71 @@ struct TokenCapture {
     return_type: usize,
     proto: usize,
     mute: usize,
+    open_depth: u32,
+    pending_opens: u32,
+    pending_break: Option<TokenBreak>,
+    line_has_tokens: bool,
     occurrences: std::collections::BTreeMap<(Option<uintb>, Option<uintb>), u32>,
     out: Vec<EmitToken>,
 }
 
 impl TokenCapture {
+    fn open_group(&mut self) {
+        if self.mute > 0 {
+            return;
+        }
+        self.pending_opens += 1;
+    }
+
+    fn close_group(&mut self) {
+        if self.mute > 0 {
+            return;
+        }
+        if self.pending_opens > 0 {
+            self.pending_opens -= 1;
+        } else if self.open_depth > 0 {
+            self.open_depth -= 1;
+            if let Some(last) = self.out.last_mut() {
+                last.groups_closed = last.groups_closed.saturating_add(1);
+            }
+        }
+    }
+
+    fn space(&mut self, spaces: int4, bump: int4) {
+        if self.mute > 0 || !self.line_has_tokens || spaces < 0 {
+            return;
+        }
+        self.pending_break = Some(match self.pending_break {
+            None => TokenBreak { spaces, bump },
+            Some(prev) => TokenBreak {
+                spaces: prev.spaces.saturating_add(spaces),
+                bump: prev.bump.max(bump),
+            },
+        });
+    }
+
+    fn end_line(&mut self) {
+        if self.mute > 0 {
+            return;
+        }
+        self.pending_opens = 0;
+        self.pending_break = None;
+        if self.open_depth > 0 {
+            if let Some(last) = self.out.last_mut() {
+                last.groups_closed = last
+                    .groups_closed
+                    .saturating_add(self.open_depth.min(u32::from(u16::MAX)) as u16);
+            }
+            self.open_depth = 0;
+        }
+        self.line_has_tokens = false;
+    }
+
     fn newline(&mut self, indent: int4) {
+        if self.mute > 0 {
+            return;
+        }
+        self.end_line();
         self.line += 1;
         self.col = indent.max(0) as usize;
     }
@@ -403,12 +482,23 @@ impl TokenCapture {
         let varref = markup.and_then(|m| m.varref);
         for (i, seg) in text.split('\n').enumerate() {
             if i > 0 {
+                self.end_line();
                 self.line += 1;
                 self.col = 0;
             }
             let body = seg.trim_matches(' ');
             if !body.is_empty() {
                 let lead = seg.len() - seg.trim_start_matches(' ').len();
+                let groups_opened = self.pending_opens.min(u32::from(u16::MAX)) as u16;
+                self.open_depth += u32::from(groups_opened);
+                self.pending_opens = 0;
+                let break_before = if self.line_has_tokens {
+                    self.pending_break.take()
+                } else {
+                    self.pending_break = None;
+                    None
+                };
+                self.line_has_tokens = true;
                 let occurrence = match (opref, varref) {
                     (None, None) => 0,
                     key => {
@@ -442,6 +532,9 @@ impl TokenCapture {
                     high: markup
                         .filter(|_| kind == TokenKind::Variable)
                         .and_then(|m| m.high),
+                    groups_opened,
+                    groups_closed: 0,
+                    break_before,
                 });
             }
             self.col += seg.encode_utf16().count();
@@ -655,19 +748,7 @@ pub trait Emit {
     /// `bump` is the extra indent if the spaces force a line break (used only
     /// by [`EmitPrettyPrint`]; the base ignores it, exactly like C++).
     fn spaces(&mut self, num: int4, _bump: int4) {
-        const SPACEARRAY: [&str; 11] = [
-            "", " ", "  ", "   ", "    ", "     ", "      ", "       ", "        ", "         ",
-            "          ",
-        ];
-        if num <= 10 {
-            self.print(SPACEARRAY[num as usize], SyntaxHighlight::NoColor);
-        } else {
-            let mut spc = String::new();
-            for _ in 0..num {
-                spc.push(' ');
-            }
-            self.print(&spc, SyntaxHighlight::NoColor);
-        }
+        emit_spaces(self, num);
     }
 
     /// Emit an opening brace with the given format and add an indent level
@@ -792,6 +873,23 @@ pub trait Emit {
             self.state_mut().pend_brace_indent = id;
             self.state_mut().pend_fired.push((gen, id));
         }
+    }
+}
+
+/// Emit `num` space characters via `emit.print(..., NoColor)`.
+fn emit_spaces<E: Emit + ?Sized>(emit: &mut E, num: int4) {
+    const SPACEARRAY: [&str; 11] = [
+        "", " ", "  ", "   ", "    ", "     ", "      ", "       ", "        ", "         ",
+        "          ",
+    ];
+    if num <= 10 {
+        emit.print(SPACEARRAY[num as usize], SyntaxHighlight::NoColor);
+    } else {
+        let mut spc = String::new();
+        for _ in 0..num {
+            spc.push(' ');
+        }
+        emit.print(&spc, SyntaxHighlight::NoColor);
     }
 }
 
@@ -1155,7 +1253,13 @@ impl EmitMarkup {
     }
     /// Take the tokens captured since the last reset.
     pub fn take_tokens(&mut self) -> Vec<EmitToken> {
-        self.capture.as_mut().map(|c| std::mem::take(&mut c.out)).unwrap_or_default()
+        self.capture
+            .as_mut()
+            .map(|c| {
+                c.end_line();
+                std::mem::take(&mut c.out)
+            })
+            .unwrap_or_default()
     }
 
     fn capture(
@@ -1392,6 +1496,7 @@ impl Emit for EmitMarkup {
     fn begin_return_type(&mut self, markup: &MarkupRef) -> int4 {
         if let Some(c) = self.capture.as_mut() {
             c.return_type += 1;
+            c.open_group();
         }
         let vr = markup.return_varref;
         self.groups.push(GroupKind::Other);
@@ -1406,6 +1511,7 @@ impl Emit for EmitMarkup {
     fn end_return_type(&mut self, _id: int4) {
         if let Some(c) = self.capture.as_mut() {
             c.return_type = c.return_type.saturating_sub(1);
+            c.close_group();
         }
         self.groups.pop();
         self.with_encoder(|e| e.close_element(&ids::ELEM_RETURN_TYPE));
@@ -1413,6 +1519,7 @@ impl Emit for EmitMarkup {
     fn begin_var_decl(&mut self, markup: &MarkupRef) -> int4 {
         if let Some(c) = self.capture.as_mut() {
             c.var_decl += 1;
+            c.open_group();
         }
         let sr = markup.symref;
         self.groups.push(GroupKind::Other);
@@ -1427,11 +1534,15 @@ impl Emit for EmitMarkup {
     fn end_var_decl(&mut self, _id: int4) {
         if let Some(c) = self.capture.as_mut() {
             c.var_decl = c.var_decl.saturating_sub(1);
+            c.close_group();
         }
         self.groups.pop();
         self.with_encoder(|e| e.close_element(&ids::ELEM_VARDECL));
     }
     fn begin_statement(&mut self, markup: &MarkupRef) -> int4 {
+        if let Some(c) = self.capture.as_mut() {
+            c.open_group();
+        }
         self.record_association(markup);
         let op = markup.opref;
         self.groups.push(GroupKind::Statement);
@@ -1444,12 +1555,16 @@ impl Emit for EmitMarkup {
         0
     }
     fn end_statement(&mut self, _id: int4) {
+        if let Some(c) = self.capture.as_mut() {
+            c.close_group();
+        }
         self.groups.pop();
         self.with_encoder(|e| e.close_element(&ids::ELEM_STATEMENT));
     }
     fn begin_func_proto(&mut self) -> int4 {
         if let Some(c) = self.capture.as_mut() {
             c.proto += 1;
+            c.open_group();
         }
         self.groups.push(GroupKind::FuncProto);
         self.with_encoder(|e| e.open_element(&ids::ELEM_FUNCPROTO));
@@ -1458,6 +1573,7 @@ impl Emit for EmitMarkup {
     fn end_func_proto(&mut self, _id: int4) {
         if let Some(c) = self.capture.as_mut() {
             c.proto = c.proto.saturating_sub(1);
+            c.close_group();
         }
         self.groups.pop();
         self.with_encoder(|e| e.close_element(&ids::ELEM_FUNCPROTO));
@@ -1667,6 +1783,9 @@ impl Emit for EmitMarkup {
         self.encode_syntax(data, hl);
     }
     fn open_paren(&mut self, paren: &str, id: int4) -> int4 {
+        if let Some(c) = self.capture.as_mut() {
+            c.open_group();
+        }
         self.capture(paren, TokenKind::Syntax, SyntaxHighlight::NoColor, None, None);
         self.with_encoder(|e| {
             e.open_element(&ids::ELEM_SYNTAX);
@@ -1679,6 +1798,9 @@ impl Emit for EmitMarkup {
     }
     fn close_paren(&mut self, paren: &str, id: int4) {
         self.capture(paren, TokenKind::Syntax, SyntaxHighlight::NoColor, None, None);
+        if let Some(c) = self.capture.as_mut() {
+            c.close_group();
+        }
         self.with_encoder(|e| {
             e.open_element(&ids::ELEM_SYNTAX);
             e.write_signed_integer(&ids::ATTRIB_CLOSE, id as i64);
@@ -1686,6 +1808,23 @@ impl Emit for EmitMarkup {
             e.close_element(&ids::ELEM_SYNTAX);
         });
         self.base.parenlevel -= 1;
+    }
+    fn open_group(&mut self) -> int4 {
+        if let Some(c) = self.capture.as_mut() {
+            c.open_group();
+        }
+        0
+    }
+    fn close_group(&mut self, _id: int4) {
+        if let Some(c) = self.capture.as_mut() {
+            c.close_group();
+        }
+    }
+    fn spaces(&mut self, num: int4, bump: int4) {
+        if let Some(c) = self.capture.as_mut() {
+            c.space(num, bump);
+        }
+        emit_spaces(self, num);
     }
     fn set_packed_output(&mut self, val: bool) {
         self.packed = val;

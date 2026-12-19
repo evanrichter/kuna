@@ -44,6 +44,9 @@ mod verify_declhighs;
 #[path = "verify_paramsymrefs.rs"]
 mod verify_paramsymrefs;
 
+#[path = "verify_tokenlayout.rs"]
+mod verify_tokenlayout;
+
 #[path = "verify_inputtypes.rs"]
 mod verify_inputtypes;
 #[path = "verify_protoclear.rs"]
