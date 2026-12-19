@@ -3110,7 +3110,16 @@ encoding makes for the Ghidra client. Anything printed in the constant colour
 (a `tag_variable` literal or a plain `print`) and case labels are `value`
 tokens. Declaration context rides along: tokens inside the return type, the
 prototype, and a local declaration are marked, and a comment or label keeps the
-space and offset it is attached to. `printc.rs (PrintC::doc_function_tokens)` runs the same
+space and offset it is attached to. Formatting hints from `PrintC` also ride
+along so a caller can re-wrap the token stream without re-parsing C:
+`EmitToken::{groups_opened, groups_closed}` count line-local formatting groups
+(`open_group`, `open_paren`, `begin_func_proto`, `begin_return_type`,
+`begin_var_decl`, `begin_statement`) with empty groups elided and open groups
+closed at line end so every line's tokens form a balanced forest, and
+`EmitToken::break_before` records any soft break from `Emit::spaces` since the
+previous token on the same line (`prettyprint.rs (TokenBreak)` carries the
+inline `spaces` count and broken-line indent `bump`; `None` on a line's first
+token). `printc.rs (PrintC::doc_function_tokens)` runs the same
 `emit_function_document` sequence with capture on. `option indentincrement`
 lives on the emitter leaf, so `printc.rs (PrintC::set_markup)` carries it into
 the leaf it swaps in: without that, the markup leaf would indent by the default

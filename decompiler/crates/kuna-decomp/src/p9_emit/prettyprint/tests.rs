@@ -892,4 +892,176 @@ mod capture {
         );
         assert_eq!(rebuild(&tokens), trimmed_lines(plain.output()).trim_end_matches('\n'));
     }
+
+    fn assert_balanced_lines(tokens: &[EmitToken]) {
+        let mut by_line: std::collections::BTreeMap<usize, Vec<&EmitToken>> =
+            std::collections::BTreeMap::new();
+        for t in tokens {
+            by_line.entry(t.line).or_default().push(t);
+        }
+        for (line, toks) in by_line {
+            let mut depth: i32 = 0;
+            for (i, t) in toks.iter().enumerate() {
+                if i == 0 {
+                    assert_eq!(
+                        t.break_before, None,
+                        "line {line}: first token {:?} carried a break",
+                        t.text
+                    );
+                }
+                depth += i32::from(t.groups_opened);
+                depth -= i32::from(t.groups_closed);
+                assert!(depth >= 0, "line {line}: negative group depth after {:?}", t.text);
+            }
+            assert_eq!(depth, 0, "line {line}: unbalanced groups ({depth} still open)");
+        }
+    }
+
+    #[test]
+    fn groups_balance_on_every_line_and_elide_empty_groups() {
+        let spc: Rc<AddrSpace> = Rc::new(ConstantSpace::new());
+        let mut markup = EmitMarkup::new();
+        markup.set_capture_tokens(true);
+        drive(&mut markup, &spc);
+        assert_balanced_lines(&markup.take_tokens());
+
+        let mut e = EmitMarkup::new();
+        e.set_capture_tokens(true);
+        let doc = e.begin_document();
+        let func = e.begin_function();
+        let blk = e.begin_block(0);
+        // Empty groups and empty parens produce no group counts.
+        let empty_g = e.open_group();
+        e.close_group(empty_g);
+        let empty_p = e.open_paren("", 0);
+        e.close_paren("", empty_p);
+        // Unclosed group across a line break closes on the line's last token.
+        let s = e.begin_statement(&MarkupRef::none());
+        let g = e.open_group();
+        e.tag_variable("a", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.tag_line();
+        e.tag_variable("b", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.close_group(g);
+        e.end_statement(s);
+        // Group still open at take_tokens closes on the final token.
+        e.tag_line();
+        let _dangling = e.open_group();
+        e.tag_variable("c", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.end_block(blk);
+        e.end_function(func);
+        e.end_document(doc);
+
+        let tokens = e.take_tokens();
+        assert_balanced_lines(&tokens);
+        let summary: Vec<(&str, u16, u16)> =
+            tokens.iter().map(|t| (t.text.as_str(), t.groups_opened, t.groups_closed)).collect();
+        assert_eq!(summary, vec![("a", 2, 2), ("b", 0, 0), ("c", 1, 1)]);
+    }
+
+    #[test]
+    fn spaces_attaches_break_hints_to_following_token_only() {
+        let mut e = EmitMarkup::new();
+        e.set_capture_tokens(true);
+        // Leading spaces before the first token of a line carry no break hint.
+        e.spaces(2, 4);
+        let s = e.begin_statement(&MarkupRef::none());
+        e.tag_func_name("f", SyntaxHighlight::FuncnameColor, &MarkupRef::none());
+        let p = e.open_paren("(", 0);
+        e.spaces(0, 10);
+        e.tag_variable("a", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.print(",", SyntaxHighlight::NoColor);
+        e.spaces(1, 0);
+        e.tag_variable("b", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.close_paren(")", p);
+        e.print(";", SyntaxHighlight::NoColor);
+        e.end_statement(s);
+
+        let tokens = e.take_tokens();
+        assert_balanced_lines(&tokens);
+        let breaks: Vec<(&str, Option<TokenBreak>, u16, u16)> = tokens
+            .iter()
+            .map(|t| (t.text.as_str(), t.break_before, t.groups_opened, t.groups_closed))
+            .collect();
+        assert_eq!(
+            breaks,
+            vec![
+                ("f", None, 1, 0),
+                ("(", None, 1, 0),
+                ("a", Some(TokenBreak { spaces: 0, bump: 10 }), 0, 0),
+                (",", None, 0, 0),
+                ("b", Some(TokenBreak { spaces: 1, bump: 0 }), 0, 0),
+                (")", None, 0, 1),
+                (";", None, 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn consecutive_spaces_merge_and_multiline_tokens_and_pending_braces_balance() {
+        let spc: Rc<AddrSpace> = Rc::new(ConstantSpace::new());
+        let mut e = EmitMarkup::new();
+        e.set_capture_tokens(true);
+
+        // Consecutive spaces() merge: spaces sum, bump takes the max.
+        e.tag_variable("a", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.spaces(1, 5);
+        e.spaces(2, 3);
+        e.tag_variable("b", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.spaces(0, 2);
+        e.spaces(1, 8);
+        e.tag_variable("c", SyntaxHighlight::VarColor, &MarkupRef::none());
+
+        // Multi-line comment inside an open group closes the group at the line break.
+        e.tag_line();
+        let g = e.open_group();
+        e.tag_comment("/* a\nb */", SyntaxHighlight::CommentColor, &spc, 0x10);
+        e.close_group(g);
+
+        // Pending brace firing in tag_line() for SameLine vs NextLine.
+        e.tag_line();
+        e.print("if", SyntaxHighlight::KeywordColor);
+        e.set_pending_brace(BraceStyle::SameLine);
+        e.tag_line();
+        e.tag_variable("x", SyntaxHighlight::VarColor, &MarkupRef::none());
+        let b1 = e.pending_brace_indent_id();
+        e.close_brace_indent("}", b1);
+
+        e.tag_line();
+        let g2 = e.open_group();
+        e.print("else", SyntaxHighlight::KeywordColor);
+        e.set_pending_brace(BraceStyle::NextLine);
+        e.tag_line();
+        e.tag_variable("y", SyntaxHighlight::VarColor, &MarkupRef::none());
+        e.close_group(g2);
+        let b2 = e.pending_brace_indent_id();
+        e.close_brace_indent("}", b2);
+
+        let tokens = e.take_tokens();
+        assert_balanced_lines(&tokens);
+
+        let b_tok = tokens.iter().find(|t| t.text == "b").expect("b");
+        assert_eq!(b_tok.break_before, Some(TokenBreak { spaces: 3, bump: 5 }));
+        let c_tok = tokens.iter().find(|t| t.text == "c").expect("c");
+        assert_eq!(c_tok.break_before, Some(TokenBreak { spaces: 1, bump: 8 }));
+
+        let first_half = tokens.iter().find(|t| t.text == "/* a").expect("first half");
+        let second_half = tokens.iter().find(|t| t.text == "b */").expect("second half");
+        assert_eq!((first_half.groups_opened, first_half.groups_closed), (1, 1));
+        assert_eq!(
+            (second_half.line, second_half.groups_opened, second_half.groups_closed, second_half.break_before),
+            (first_half.line + 1, 0, 0, None)
+        );
+
+        let if_tok = tokens.iter().find(|t| t.text == "if").expect("if");
+        let braces: Vec<&EmitToken> = tokens.iter().filter(|t| t.text == "{").collect();
+        assert_eq!(braces.len(), 2);
+        // SameLine `{` sits on the `if` line with a 1-space break.
+        assert_eq!(braces[0].line, if_tok.line);
+        assert_eq!(braces[0].break_before, Some(TokenBreak { spaces: 1, bump: 0 }));
+        // NextLine `{` sits on the line after `else` with no break_before, and `else`'s group closed on its line.
+        let else_tok = tokens.iter().find(|t| t.text == "else").expect("else");
+        assert_eq!((else_tok.groups_opened, else_tok.groups_closed), (1, 1));
+        assert_eq!(braces[1].line, else_tok.line + 1);
+        assert_eq!(braces[1].break_before, None);
+    }
 }
