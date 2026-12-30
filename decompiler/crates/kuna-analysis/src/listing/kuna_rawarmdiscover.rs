@@ -21,8 +21,9 @@ use smallvec::SmallVec;
 
 use super::classify::{Classified, absolute_branch_target, classify};
 use super::decode::decode_ops;
+use super::kuna_armsweep;
 use super::kuna_armwalkmode::{ModeField, RETURN_SEARCH_LIMIT, ReturnSearch, return_evidence};
-use super::kuna_rawdiscover::{RawDiscovery, measure_declared_roots, sweep_call_targets};
+use super::kuna_rawdiscover::{RawDiscovery, measure_declared_roots};
 use super::model::RawOp;
 use super::walk::in_exec;
 use super::{Listing, ListingDetail, kuna_callerreads, kuna_rawextent};
@@ -42,26 +43,26 @@ pub(super) fn discover(
     }
     let field = ModeField::from_arch(arch)?;
     let hint = field.get(arch, space, seeds[0]);
+    let swept = kuna_armsweep::sweep_arm_call_targets(
+        arch, translate, space, ranges, seeds, Some(&field), hint,
+    );
+    let mut changed_context = swept.changed_context;
     let scratch = translate.context_scope()?;
-    let mut changed_context = false;
-    let mut entries = sweep_call_targets(translate, space, ranges, None, || {
-        if !changed_context {
-            changed_context = !translate.last_context_commits().is_empty();
-        }
-    });
-    entries.extend_from_slice(seeds);
-    entries.sort_unstable();
-    entries.dedup();
+    scratch.protect_variable(b"TMode").ok()?;
+    let coverage = proof_coverage(ranges);
     let mut walk = Walk {
         translate, space, field, hint,
         ops: Vec::new(), functions: Vec::new(), pending: Vec::new(),
-        visited: FxHashSet::default(), visited_functions: FxHashSet::default(), call_modes: Vec::new(),
+        visited: FxHashSet::default(), visited_functions: FxHashSet::default(),
+        decoded_functions: FxHashSet::default(),
+        call_modes: swept.switched,
     };
-    walk.enqueue_roots(&entries);
-    walk.run(ranges, None, &mut changed_context);
+    walk.enqueue_roots(seeds);
+    walk.enqueue_mode_roots(&swept.targets);
+    walk.run(&coverage, None, &mut changed_context);
     drop(scratch);
-    entries.clear();
-    entries.extend(walk.visited_functions.iter().map(|item| item.location.addr));
+    let mut entries: Vec<u64> = seeds.to_vec();
+    entries.extend(walk.decoded_functions.iter().copied());
     let mut mode_paints = Vec::new();
     let mut entry_modes = Vec::new();
 
@@ -72,7 +73,6 @@ pub(super) fn discover(
         let scratch = translate.context_scope()?;
         scratch.protect_variable(b"TMode").ok()?;
         walk.visited_functions.clear();
-        let coverage = proof_coverage(ranges);
         let mut proof = Proof::default();
         walk.enqueue_roots(seeds);
         walk.functions.sort_unstable_by_key(|item| item.location.addr);
@@ -178,8 +178,9 @@ struct Walk<'a> {
     ops: Vec<RawOp>,
     functions: Vec<Item>,
     pending: Vec<Item>,
-    visited: FxHashSet<u64>,
+    visited: FxHashSet<ModeAddress>,
     visited_functions: FxHashSet<Item>,
+    decoded_functions: FxHashSet<u64>,
     /// The `TMode` each direct call of the candidate walk committed at its target.
     call_modes: Vec<(u64, u32)>,
 }
@@ -191,53 +192,69 @@ impl Walk<'_> {
         }));
     }
 
-    fn next(&mut self) -> Option<Item> {
-        self.pending.pop().or_else(|| {
-            while let Some(item) = self.functions.pop() {
-                if self.visited_functions.insert(item) {
-                    return Some(item);
-                }
+    fn enqueue_mode_roots(&mut self, roots: &[(u64, u32)]) {
+        self.functions.extend(roots.iter().map(|&(addr, mode)| Item {
+            location: ModeAddress { addr, mode }, called: false,
+        }));
+    }
+
+    fn next(&mut self) -> Option<(Item, bool)> {
+        if let Some(item) = self.pending.pop() {
+            return Some((item, false));
+        }
+        while let Some(item) = self.functions.pop() {
+            if self.visited_functions.insert(item) {
+                return Some((item, true));
             }
-            None
-        })
+        }
+        None
     }
 
     /// The raw inventory needs only addresses, not a Listing's instruction,
     /// function or reference models. Use the same two-level worklist for both
     /// traversals, and the Listing's classifier and executable admission rule.
-    /// With no carried mode this preserves the legacy LIFO decode order.
     fn run(&mut self, coverage: &[(u64, u64)], mut proof: Option<&mut Proof>, changed_context: &mut bool) {
-        let mut reads = proof.as_ref().map(|_| self.field.read_override(self.translate));
+        let mut reads = self.field.read_override(self.translate);
         let mut return_budget = RETURN_SEARCH_LIMIT;
         loop {
-            while let Some(item) = self.next() {
+            while let Some((item, is_entry)) = self.next() {
                 let ModeAddress { addr, mode } = item.location;
                 if !in_exec(coverage, addr) {
                     continue;
                 }
-                if let Some(proof) = &mut proof {
-                    let alignment = if mode == 0 { 4 } else { 2 };
-                    if !addr.is_multiple_of(alignment) || proof.revisit(item, &mut self.pending) {
-                        continue;
-                    }
-                } else if !self.visited.insert(addr) {
+                let alignment = if mode == 0 { 4 } else { 2 };
+                if !addr.is_multiple_of(alignment) {
                     continue;
                 }
-                if let Some(reads) = &mut reads {
-                    reads.set(Some(mode));
+                if let Some(proof) = &mut proof {
+                    if proof.revisit(item, &mut self.pending) {
+                        continue;
+                    }
+                } else if !self.visited.insert(item.location) {
+                    if is_entry {
+                        self.decoded_functions.insert(addr);
+                    }
+                    continue;
                 }
+                reads.set(Some(mode));
                 let len = decode_ops(self.translate, addr, self.space, &mut self.ops);
                 if proof.is_none() && !*changed_context {
                     *changed_context = !self.translate.last_context_commits().is_empty();
                 }
                 let Ok(len @ 1..) = len else {
                     if proof.is_none() {
-                        self.visited.remove(&addr);
+                        self.visited.remove(&item.location);
                     }
                     continue;
                 };
-                if proof.is_some() && !contains_span(coverage, addr, u64::from(len)) {
+                if !contains_span(coverage, addr, u64::from(len)) {
+                    if proof.is_none() {
+                        self.visited.remove(&item.location);
+                    }
                     continue;
+                }
+                if proof.is_none() && is_entry {
+                    self.decoded_functions.insert(addr);
                 }
                 let flow = classify(&self.ops, addr, len);
                 let mut callee = None;
@@ -247,14 +264,16 @@ impl Walk<'_> {
                         if !in_exec(coverage, target) {
                             continue;
                         }
-                        let target_mode = if proof.is_some() {
-                            self.field.successor(target, mode, &commits)
-                        } else {
+                        let target_mode = self.field.successor(target, mode, &commits);
+                        if proof.is_none() {
                             if let Some(committed) = self.field.committed(target, &commits) {
                                 self.call_modes.push((target, committed));
                             }
-                            mode
-                        };
+                        }
+                        let target_align = if target_mode == 0 { 4 } else { 2 };
+                        if !target.is_multiple_of(target_align) {
+                            continue;
+                        }
                         let location = ModeAddress { addr: target, mode: target_mode };
                         self.functions.push(Item { location, called: proof.is_some() });
                         callee.get_or_insert(location);

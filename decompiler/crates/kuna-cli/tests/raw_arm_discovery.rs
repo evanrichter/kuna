@@ -261,3 +261,119 @@ fn a_declared_function_between_two_opposite_mode_callees_keeps_its_mode() {
     let rows = run(image.path(), "decompile-all", "0x8000", "thumb", &args);
     assert!(code(&rows, 0x8200).contains("return a0 + 3;"), "{rows:?}");
 }
+
+#[test]
+fn raw_arm_sweep_filters_phantom_data_calls_and_measures_literal_trampoline() {
+    let mut bytes = vec![0u8; 0x200];
+    let write_words = |buf: &mut [u8], at: usize, words: &[u32]| {
+        for (i, &w) in words.iter().enumerate() {
+            let off = at + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    // 0x0000: push {lr}; bl 0x0014; bl 0x0060; pop {pc}.
+    write_words(&mut bytes, 0x0000, &[0xe92d_4000, 0xeb00_0002, 0xeb00_0014, 0xe8bd_8000]);
+    // 0x0014: mov r0, #7; bx lr.
+    write_words(&mut bytes, 0x0014, &[0xe3a0_0007, 0xe12f_ff1e]);
+    // 0x0020 (uncalled): push {lr}; bl 0x0030; pop {pc} -> 0x0030 found by sweep.
+    write_words(&mut bytes, 0x0020, &[0xe92d_4000, 0xeb00_0001, 0xe8bd_8000]);
+    // 0x0030: mov r0, #42; bx lr.
+    write_words(&mut bytes, 0x0030, &[0xe3a0_002a, 0xe12f_ff1e]);
+    // 0x0040 (uncalled): cmp r0, #0; blne 0x0050; bx lr -> 0x0050 found via real conditional BL.
+    write_words(&mut bytes, 0x0040, &[0xe350_0000, 0x1b00_0001, 0xe12f_ff1e]);
+    // 0x0050: mov r0, #9; bx lr.
+    write_words(&mut bytes, 0x0050, &[0xe3a0_0009, 0xe12f_ff1e]);
+    // 0x0060 (trailing trampoline): ldr pc, [pc, #-4]; .word 0x40007e10.
+    write_words(&mut bytes, 0x0060, &[0xe51f_f004, 0x4000_7e10]);
+
+    // 0x00d0..0x00e8: bitmap data covering both 0x00d4 (4-byte) and 0x00d6 (2-byte aligned).
+    bytes[0x00d0..0x00e8].copy_from_slice(&[
+        0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00,
+        0xfe, 0x20, 0xfe, 0x20, 0xfe, 0xc0, 0xcc, 0xc0, 0xa3,
+    ]);
+    // 0x0104: 4-byte-aligned BL in bitmap targeting 0x00d4.
+    write_words(&mut bytes, 0x0100, &[0xfe00_fe00, 0xebff_fff2, 0xfe00_fe00]);
+    // 0x0120: ASCII string targeted by a 4-byte-aligned BL at 0x0140.
+    bytes[0x0120..0x013a].copy_from_slice(b"Hello, world! Font bitmap\0");
+    write_words(&mut bytes, 0x0140, &[0xebff_fff6]);
+    // 0x0154: conditional BL (`blvs`) inside ASCII targeting mid-function 0x0018.
+    bytes[0x0150..0x0154].copy_from_slice(b"abcd");
+    write_words(&mut bytes, 0x0154, &[0x6bff_ffaf]);
+    bytes[0x0158..0x015c].copy_from_slice(b"efgh");
+    // 0x0160: 4-byte-aligned BL targeting zero fill at 0x01a0.
+    write_words(&mut bytes, 0x0160, &[0xeb00_000e]);
+    // 0x0180: undecodable 0xffd3_fe00 followed at +2 (0x0182) by misaligned `bl 0x00d6`.
+    bytes[0x0180..0x0186].copy_from_slice(&[0x00, 0xfe, 0xd3, 0xff, 0xff, 0xeb]);
+
+    let image = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(image.path(), &bytes).unwrap();
+    let specs = common::repo_root().join("specs");
+    let (stdout, stderr, status) = common::run_kuna(&[
+        "functions", image.path().to_str().unwrap(), "--json", "--raw-image", "--target",
+        "ARM:LE:32:v4t:default", "--base", "0x0", "--isa", "arm", "--entry", "0x0",
+        "--sleighpath", specs.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
+    let rows = doc["functions"].as_array().expect("functions array");
+    let entries: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|row| (row["address"].as_u64().unwrap(), row["size"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(0x0000, 16), (0x0014, 8), (0x0030, 8), (0x0050, 8), (0x0060, 8)],
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn raw_thumb_sweep_filters_phantom_data_calls() {
+    let mut bytes = vec![0u8; 0x100];
+    let write_halves = |buf: &mut [u8], at: usize, halves: &[u16]| {
+        for (i, &h) in halves.iter().enumerate() {
+            let off = at + i * 2;
+            buf[off..off + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    };
+
+    // 0x0000 (seed): push {lr}; bl 0x0010; pop {pc}.
+    write_halves(&mut bytes, 0x0000, &[0xb500, 0xf000, 0xf805, 0xbd00]);
+    // 0x0010: movs r0, #1; bx lr.
+    write_halves(&mut bytes, 0x0010, &[0x2001, 0x4770]);
+    // 0x0020 (uncalled): push {lr}; bl 0x0030; pop {pc} -> 0x0030 found by sweep.
+    write_halves(&mut bytes, 0x0020, &[0xb500, 0xf000, 0xf805, 0xbd00]);
+    // 0x0030: movs r0, #7; bx lr.
+    write_halves(&mut bytes, 0x0030, &[0x2007, 0x4770]);
+
+    // Phantom Thumb BLs in data flanked by benign halfwords so target validation is exercised:
+    // 0x0050 -> 0x0080 (00 fe 00 fe bitmap / orphaned Thumb-1 BL suffix)
+    write_halves(&mut bytes, 0x004e, &[0x46c0, 0xf000, 0xf816, 0x46c0]);
+    // 0x0058 -> 0x0090 (zero fill)
+    write_halves(&mut bytes, 0x0056, &[0x46c0, 0xf000, 0xf81a, 0x46c0]);
+    // 0x0060 -> 0x00a0 (Thumb UDF)
+    write_halves(&mut bytes, 0x005e, &[0x46c0, 0xf000, 0xf81e, 0x46c0]);
+    // 0x0068 -> 0x0012 (mid-function `bx lr`) flanked by zero fill on both sides.
+    write_halves(&mut bytes, 0x0068, &[0xf7ff, 0xffd3]);
+
+    // Target regions in data:
+    bytes[0x0080..0x0088].copy_from_slice(&[0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe]);
+    write_halves(&mut bytes, 0x00a0, &[0xde00, 0xde00]);
+
+    let image = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(image.path(), &bytes).unwrap();
+    let specs = common::repo_root().join("specs");
+    for target in ["ARM:LE:32:v4t:default", "ARM:LE:32:Cortex:default"] {
+        let (stdout, stderr, status) = common::run_kuna(&[
+            "functions", image.path().to_str().unwrap(), "--json", "--raw-image", "--target",
+            target, "--base", "0x0", "--isa", "thumb", "--entry", "0x1",
+            "--sleighpath", specs.to_str().unwrap(),
+        ]);
+        assert_eq!(status, 0, "{target}: {stderr}");
+        let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
+        let rows = doc["functions"].as_array().expect("functions array");
+        let entries: Vec<u64> = rows.iter().map(|row| row["address"].as_u64().unwrap()).collect();
+        assert_eq!(entries, vec![0x0000, 0x0010, 0x0030], "{target}: {rows:?}");
+    }
+}

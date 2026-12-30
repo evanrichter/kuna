@@ -157,7 +157,10 @@ pub(super) fn measure_arm(
             continue;
         };
         let bound = entries.get(i + 1).map_or(hi, |&next| hi.min(next));
-        if let Some(end) = listing_end(listing, entry, bound, &mut seen, &mut pending, &mut remaining) {
+        if let Some(end) = listing_end(
+            arch, translate, code_space, &loader, big_endian, listing, entry, bound, &mut seen,
+            &mut pending, &mut remaining,
+        ) {
             let walk = Reached {
                 arch,
                 translate,
@@ -174,7 +177,13 @@ pub(super) fn measure_arm(
 }
 
 /// Return a shorter end only after all paths close in the decoded graph.
+#[allow(clippy::too_many_arguments)]
 fn listing_end(
+    arch: &Architecture,
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    loader: &RefCell<Box<dyn LoadImage>>,
+    big_endian: bool,
     listing: &Listing,
     entry: u64,
     bound: u64,
@@ -216,8 +225,17 @@ fn listing_end(
         {
             return None;
         }
-        if (flow.is_computed && flow.kind != FlowKind::ComputedCall)
-            || (!flow.is_terminal && insn.branches().is_empty() && insn.fall_through.is_none())
+        let literal_tail_jump = flow.kind == FlowKind::ComputedJump
+            && insn.branches().is_empty()
+            && insn.len == 4
+            && is_arm_literal_tail_jump(
+                arch, translate, code_space, loader, big_endian, vma, entry, bound,
+            );
+        if (!literal_tail_jump && flow.is_computed && flow.kind != FlowKind::ComputedCall)
+            || (!literal_tail_jump
+                && !flow.is_terminal
+                && insn.branches().is_empty()
+                && insn.fall_through.is_none())
             || (flow.is_conditional && insn.fall_through.is_none() && !insn.branches().contains(&next))
         {
             return None;
@@ -226,6 +244,62 @@ fn listing_end(
         pending.extend(insn.fall_through);
     }
     Some(end)
+}
+
+/// Whether the 4-byte instruction at `vma` is an A32 `ldr{cond} pc, [pc, #±imm12]`
+/// or Thumb-2 `ldr.w pc, [pc, #±imm12]` whose literal word names a target outside
+/// `[entry, bound)`: a fixed-target veneer/trampoline that leaves the function.
+#[allow(clippy::too_many_arguments)]
+fn is_arm_literal_tail_jump(
+    arch: &Architecture,
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    loader: &RefCell<Box<dyn LoadImage>>,
+    big_endian: bool,
+    vma: u64,
+    entry: u64,
+    bound: u64,
+) -> bool {
+    let mut raw = [0u8; 4];
+    let at = Address::new(Rc::clone(code_space), vma);
+    if !loader.try_borrow_mut().is_ok_and(|mut loader| loader.load_fill(&mut raw, &at).is_ok()) {
+        return false;
+    }
+    let thumb = arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1);
+    let pool_addr = if thumb {
+        let half = |i: usize| {
+            let pair = [raw[i], raw[i + 1]];
+            if big_endian { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+        };
+        let first = half(0);
+        let second = half(2);
+        if !matches!(first, 0xf8df | 0xf85f) || (second >> 12) != 0xf {
+            return false;
+        }
+        let base = vma.wrapping_add(4) & !3;
+        let imm = u64::from(second & 0xfff);
+        if first == 0xf8df { base.wrapping_add(imm) } else { base.wrapping_sub(imm) }
+    } else {
+        let word = if big_endian { u32::from_be_bytes(raw) } else { u32::from_le_bytes(raw) };
+        if word >> 28 == 0xf || (word & 0x0f7f_f000) != 0x051f_f000 {
+            return false;
+        }
+        let base = vma.wrapping_add(8);
+        let imm = u64::from(word & 0xfff);
+        if word & (1 << 23) != 0 { base.wrapping_add(imm) } else { base.wrapping_sub(imm) }
+    };
+    let mut target_raw = [0u8; 4];
+    let pool = Address::new(Rc::clone(code_space), pool_addr);
+    if !loader.try_borrow_mut().is_ok_and(|mut loader| loader.load_fill(&mut target_raw, &pool).is_ok()) {
+        return false;
+    }
+    let target_word = if translate.is_big_endian() {
+        u32::from_be_bytes(target_raw)
+    } else {
+        u32::from_le_bytes(target_raw)
+    };
+    let target = u64::from(target_word & !1);
+    !(entry..bound).contains(&target)
 }
 
 /// The instructions one completed walk reached, with what reading them takes.

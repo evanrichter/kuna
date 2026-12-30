@@ -119,19 +119,28 @@ pub fn discover(
         db.get_variable_value(b"TMode", &Address::new(Rc::clone(code_space), seeds[0])).ok()
     }) == Some(1);
     let mut roots: Vec<u64> = seeds.to_vec();
-    roots.extend(crate::loader::kuna_realmodecs::without_commits(arch, translate, || {
-        let swept = sweep_call_targets(translate, code_space, exec_ranges, mz, || {});
-        match mz {
-            Some(mz) => swept
-                .into_iter()
-                .filter(|&target| {
-                    seeds.contains(&target)
-                        || kuna_mzsweep::opens_as_code(translate, code_space, exec_ranges, mz, target)
-                })
-                .collect(),
-            None => swept,
-        }
-    }));
+    if mz.is_none() && arm32 {
+        let field = super::kuna_armwalkmode::ModeField::from_arch(arch);
+        let hint = field.as_ref().map_or(0, |f| f.get(arch, code_space, seeds[0]));
+        let swept = super::kuna_armsweep::sweep_arm_call_targets(
+            arch, translate, code_space, exec_ranges, seeds, field.as_ref(), hint,
+        );
+        roots.extend(swept.targets.into_iter().map(|(target, _)| target));
+    } else {
+        roots.extend(crate::loader::kuna_realmodecs::without_commits(arch, translate, || {
+            let swept = sweep_call_targets(translate, code_space, exec_ranges, mz, || {});
+            match mz {
+                Some(mz) => swept
+                    .into_iter()
+                    .filter(|&target| {
+                        seeds.contains(&target)
+                            || kuna_mzsweep::opens_as_code(translate, code_space, exec_ranges, mz, target)
+                    })
+                    .collect(),
+                None => swept,
+            }
+        }));
+    }
     roots.sort_unstable();
     roots.dedup();
 
@@ -332,13 +341,13 @@ impl PcodeEmit for CallTargets<'_> {
 /// A decode that fails part-way into an instruction leaves the cursor off the
 /// alignment, so advancing by `step` alone would keep it off for the rest of
 /// the range.
-fn next_aligned(vma: u64, step: u64) -> u64 {
+pub(super) fn next_aligned(vma: u64, step: u64) -> u64 {
     let next = vma.saturating_add(step);
     next - (next % step)
 }
 
 /// Whether `vma` lies in any half-open executable range.
-fn in_ranges(ranges: &[(u64, u64)], vma: u64) -> bool {
+pub(super) fn in_ranges(ranges: &[(u64, u64)], vma: u64) -> bool {
     ranges.iter().any(|&(lo, hi)| vma >= lo && vma < hi)
 }
 
