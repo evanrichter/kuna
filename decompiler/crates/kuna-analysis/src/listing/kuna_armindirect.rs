@@ -812,7 +812,7 @@ pub(super) fn is_covered(covered: &BTreeMap<u64, u32>, addr: u64, len: u64) -> b
 }
 
 /// Available contiguous bytes starting at `addr` inside `ranges`, capped at `max`.
-fn avail_bytes(ranges: &[(u64, u64)], addr: u64, max: usize) -> usize {
+pub(super) fn avail_bytes(ranges: &[(u64, u64)], addr: u64, max: usize) -> usize {
     ranges
         .iter()
         .find_map(|&(lo, hi)| (addr >= lo && addr < hi).then(|| ((hi - addr) as usize).min(max)))
@@ -821,7 +821,7 @@ fn avail_bytes(ranges: &[(u64, u64)], addr: u64, max: usize) -> usize {
 
 /// Whether `bytes` begin with a canonical Thumb stack-frame prologue
 /// (`push`, `push.w`/`stmdb sp!`, `str.w rN,[sp,#-4]!`, `vpush`, `sub sp`, `sub.w sp`).
-fn is_thumb_function_prologue(bytes: &[u8], insn_be: bool) -> bool {
+pub(super) fn is_thumb_function_prologue(bytes: &[u8], insn_be: bool) -> bool {
     if bytes.len() < 2 {
         return false;
     }
@@ -859,7 +859,7 @@ fn is_thumb_function_prologue(bytes: &[u8], insn_be: bool) -> bool {
 
 /// Whether `bytes` begin with a canonical unconditional A32 stack-frame prologue
 /// (`stmdb sp!`, `str rN,[sp,#-4]!`, `sub sp`, `vpush`, or APCS `mov ip, sp; stmdb`).
-fn is_arm_function_prologue(bytes: &[u8], insn_be: bool) -> bool {
+pub(super) fn is_arm_function_prologue(bytes: &[u8], insn_be: bool) -> bool {
     if bytes.len() < 4 {
         return false;
     }

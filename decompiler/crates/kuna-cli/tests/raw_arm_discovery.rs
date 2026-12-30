@@ -527,3 +527,107 @@ fn raw_arm_discovers_indirect_pointer_table_and_prologue_functions() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn raw_arm_preserves_arm_mode_against_spurious_candidate_blx() {
+    let mut bytes = vec![0u8; 0x240];
+    let write_words = |buf: &mut [u8], at: usize, words: &[u32]| {
+        for (i, &w) in words.iter().enumerate() {
+            let off = at + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    let arm_bl = |site: usize, target: usize| -> u32 {
+        let diff = (target as i64) - ((site as i64) + 8);
+        0xeb00_0000 | (((diff >> 2) as u32) & 0x00ff_ffff)
+    };
+    let arm_blx = |site: usize, target: usize| -> u32 {
+        let diff = (target as i64) - ((site as i64) + 8);
+        let h = (((diff >> 1) & 1) as u32) << 24;
+        0xfa00_0000 | h | (((diff >> 2) as u32) & 0x00ff_ffff)
+    };
+
+    // 0x0000 (seed): A32 push {lr}; bl 0x0010; blx 0x0020; pop {pc}.
+    // Calling a real Thumb helper early must not flip the linear sweep to Thumb
+    // across subsequent A32 code.
+    write_words(
+        &mut bytes,
+        0x0000,
+        &[0xe92d_4000, arm_bl(0x0004, 0x0010), arm_blx(0x0008, 0x0020), 0xe8bd_8000],
+    );
+    // 0x0010: A32 mov r0, #1; bx lr.
+    write_words(&mut bytes, 0x0010, &[0xe3a0_0001, 0xe12f_ff1e]);
+    // 0x0020: real Thumb helper: push {r4, lr}; movs r0, #7; pop {r4, pc}.
+    bytes[0x0020..0x0026].copy_from_slice(&[0x10, 0xb5, 0x07, 0x20, 0x10, 0xbd]);
+
+    // 0x0040 (132-byte A32 function, table-only, no direct BL caller):
+    // push {r4-r8, lr}; sub sp, sp, #0x2b0; mov r6, r0; mov r8, r1; ...; add sp, sp, #0x2b0; pop {r4-r8, pc}.
+    bytes[0x0040..0x0050].copy_from_slice(&[
+        0xf0, 0x41, 0x2d, 0xe9, 0x2b, 0xde, 0x4d, 0xe2, 0x00, 0x60, 0xa0, 0xe1, 0x01, 0x80, 0xa0,
+        0xe1,
+    ]);
+    for i in 0..27usize {
+        let word = if i % 2 == 0 { 0xe086_0008 } else { 0xe280_0001 };
+        write_words(&mut bytes, 0x0050 + i * 4, &[word]);
+    }
+    write_words(&mut bytes, 0x00bc, &[0xe28d_de2b, 0xe8bd_81f0]);
+
+    // 0x0100 (16-byte A32 function whose Thumb misdecode accidentally terminates
+    // cleanly at 14 bytes: `ands r0, r2; push.w {r0}; push.w {r0}; pop.w {r4, pc}`).
+    write_words(&mut bytes, 0x0100, &[0xe92d_4010, 0xe92d_0001, 0xe8bd_0001, 0xe8bd_8010]);
+
+    // 0x0120 (unreached A32 caller): push {lr}; bl 0x0140; pop {pc}.
+    write_words(&mut bytes, 0x0120, &[0xe92d_4000, arm_bl(0x0124, 0x0140), 0xe8bd_8000]);
+    // 0x0140 (frameless A32 leaf called by both BL 0x0140 and spurious BLX 0x0140):
+    // mov r0, #9; bx lr.
+    write_words(&mut bytes, 0x0140, &[0xe3a0_0009, 0xe12f_ff1e]);
+
+    // 0x0150 (unreached A32 caller): push {lr}; blx 0x0160; pop {pc}.
+    write_words(&mut bytes, 0x0150, &[0xe92d_4000, arm_blx(0x0154, 0x0160), 0xe8bd_8000]);
+    // 0x0160 (real unreached Thumb function): push {r4, lr}; movs r0, #5; pop {r4, pc}.
+    bytes[0x0160..0x0166].copy_from_slice(&[0x10, 0xb5, 0x05, 0x20, 0x10, 0xbd]);
+
+    // 0x0180: pointer table referencing 0x0040 and 0x0100.
+    write_words(&mut bytes, 0x0180, &[0x0040, 0x0100]);
+    // 0x01a0: spurious A32 BLX words in data targeting 0x0040, 0x0100, and 0x0140.
+    write_words(
+        &mut bytes,
+        0x01a0,
+        &[
+            0xe1a0_0000,
+            arm_blx(0x01a4, 0x0040),
+            arm_blx(0x01a8, 0x0100),
+            arm_blx(0x01ac, 0x0140),
+            0xe1a0_0000,
+        ],
+    );
+
+    let image = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(image.path(), &bytes).unwrap();
+    let specs = common::repo_root().join("specs");
+    for target in ["ARM:LE:32:v7:default", "ARM:LE:32:v4t:default"] {
+        let (stdout, stderr, status) = common::run_kuna(&[
+            "functions", image.path().to_str().unwrap(), "--json", "--raw-image", "--target",
+            target, "--base", "0x0", "--isa", "arm", "--entry", "0x0",
+            "--sleighpath", specs.to_str().unwrap(),
+        ]);
+        assert_eq!(status, 0, "{target}: {stderr}");
+        let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
+        let rows = doc["functions"].as_array().expect("functions array");
+        let size = |address: u64| {
+            rows.iter()
+                .find(|row| row["address"].as_u64() == Some(address))
+                .and_then(|row| row["size"].as_u64())
+        };
+        assert_eq!(size(0x0040), Some(132), "{target}: {rows:?}");
+        assert_eq!(size(0x0100), Some(16), "{target}: {rows:?}");
+        assert_eq!(size(0x0140), Some(8), "{target}: {rows:?}");
+        if target == "ARM:LE:32:v7:default" {
+            assert_eq!(size(0x0160), Some(6), "{target}: {rows:?}");
+        }
+    }
+
+    let rows = functions(image.path(), "decompile-all", "0x0", "arm", &["0x0"]);
+    assert!(!code(&rows, 0x0040).is_empty(), "{rows:?}");
+    assert!(code(&rows, 0x0140).contains("return 9;"), "{rows:?}");
+}

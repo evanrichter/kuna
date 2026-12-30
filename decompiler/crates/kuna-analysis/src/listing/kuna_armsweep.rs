@@ -34,19 +34,25 @@ use std::rc::Rc;
 use kuna_base::address::Address;
 use kuna_base::space::AddrSpace;
 use kuna_decomp::architecture::Architecture;
-use kuna_decomp::kuna_fasthash::FxHashMap;
+use kuna_decomp::kuna_fasthash::{FxHashMap, FxHashSet};
 use kuna_num::{opcodes::OpCode, pcoderaw::VarnodeData};
 use kuna_sleigh::loadimage::LoadImage;
 use kuna_sleigh::translate::{PcodeEmit, Translate};
 
 use super::classify::classify;
 use super::decode::decode_ops;
+use super::kuna_armindirect::{avail_bytes, is_arm_function_prologue, is_thumb_function_prologue};
 use super::kuna_armwalkmode::ModeField;
 use super::kuna_rawdiscover::{in_ranges, next_aligned};
+use super::model::{FlowKind, RawOp};
 
 /// The instructions [`arm_opens_as_code`] decodes before accepting a target
 /// whose opening run has not reached a control transfer.
 const OPENING_INSNS: usize = 32;
+
+/// Maximum instructions walked when probing whether a mode-switching call
+/// target validates cleanly as a subroutine in a candidate mode.
+const MODE_PROBE_INSNS: usize = 256;
 
 /// How many clean A32 instructions back a conditional `BL<cond>` may look for
 /// an unconditional flag-setting instruction.
@@ -56,16 +62,19 @@ const FLAG_SETTER_WINDOW: u8 = 8;
 pub(super) struct ArmSweepResult {
     /// Accepted `(target, target_mode)` pairs, sorted and deduplicated.
     pub targets: Vec<(u64, u32)>,
-    /// Targets where an accepted call committed an opposite `TMode`.
-    pub switched: Vec<(u64, u32)>,
-    /// Whether any accepted call committed context.
+    /// Target modes observed on accepted calls: `BLX` mode commits plus
+    /// `hint`-mode `BL` calls so same-mode callers contradict spurious `BLX`
+    /// guesses at the same entry.
+    pub call_modes: Vec<(u64, u32)>,
+    /// Whether any accepted call committed an opposite `TMode`.
     pub changed_context: bool,
 }
 
-/// Sweep `exec_ranges` starting in `hint` mode (0 = A32, 1 = Thumb), keeping
-/// only mode-aligned direct calls from plausible call sites whose targets open
-/// as plausible code in their target mode. Only validated mode-switching calls
-/// (`BLX`) advance the sweep's private `TMode`.
+/// Sweep `exec_ranges` in `hint` mode (0 = A32, 1 = Thumb), keeping only
+/// mode-aligned direct calls from plausible call sites whose targets open as
+/// plausible code in their target mode. Mode-switching (`BLX`) targets are
+/// validated against both modes without flipping the linear sweep's `TMode`
+/// across subsequent code.
 pub(super) fn sweep_arm_call_targets(
     arch: &Architecture,
     translate: &dyn Translate,
@@ -85,7 +94,7 @@ pub(super) fn sweep_arm_call_targets(
     sorted_seeds.sort_unstable();
 
     let mut targets: Vec<(u64, u32)> = Vec::new();
-    let mut switched: Vec<(u64, u32)> = Vec::new();
+    let mut call_modes: Vec<(u64, u32)> = Vec::new();
     let mut changed_context = false;
     let mut target_cache: FxHashMap<(u64, u32), bool> = FxHashMap::default();
     let mut probe_ops = Vec::new();
@@ -194,32 +203,43 @@ pub(super) fn sweep_arm_call_targets(
                                 target_mode == hint && sorted_seeds.binary_search(&target).is_ok();
                             let accepted = is_hint_seed
                                 || *target_cache.entry((target, target_mode)).or_insert_with(|| {
-                                    arm_opens_as_code(
-                                        translate,
-                                        code_space,
-                                        exec_ranges,
-                                        &loader,
-                                        big_endian,
-                                        field,
-                                        target,
-                                        target_mode,
-                                        &mut probe_ops,
-                                    )
+                                    if target_mode != hint {
+                                        prefers_alternate_mode_with_loader(
+                                            translate,
+                                            code_space,
+                                            exec_ranges,
+                                            &loader,
+                                            big_endian,
+                                            field,
+                                            &sorted_seeds,
+                                            target,
+                                            hint,
+                                            target_mode,
+                                            &mut probe_ops,
+                                        )
+                                    } else {
+                                        arm_opens_as_code(
+                                            translate,
+                                            code_space,
+                                            exec_ranges,
+                                            &loader,
+                                            big_endian,
+                                            field,
+                                            target,
+                                            target_mode,
+                                            &mut probe_ops,
+                                        )
+                                    }
                                 });
                             if accepted {
                                 targets.push((target, target_mode));
                                 if let Some(committed) = field.and_then(|f| f.committed(target, &commits)) {
-                                    let _ = arch.with_context_db_mut(|db| {
-                                        db.set_variable(
-                                            b"TMode",
-                                            &Address::new(Rc::clone(code_space), target),
-                                            committed,
-                                        )
-                                    });
+                                    call_modes.push((target, committed));
                                     if committed != hint {
-                                        switched.push((target, committed));
                                         changed_context = true;
                                     }
+                                } else if target_mode == hint {
+                                    call_modes.push((target, hint));
                                 }
                             }
                         }
@@ -251,10 +271,262 @@ pub(super) fn sweep_arm_call_targets(
 
     targets.sort_unstable();
     targets.dedup();
-    switched.sort_unstable();
-    switched.dedup();
+    call_modes.sort_unstable();
+    call_modes.dedup();
 
-    ArmSweepResult { targets, switched, changed_context }
+    ArmSweepResult { targets, call_modes, changed_context }
+}
+
+/// Whether an unproven candidate-walk mode switch (`BLX`) targeting `target`
+/// in `alt_mode` (`alt_mode != hint`) should override the image's `hint` mode.
+///
+/// The target must decode cleanly as a plausible `alt_mode` subroutine. When
+/// `target` is also aligned for `hint` mode, begins with a canonical
+/// `hint`-mode stack-frame prologue (and not an `alt_mode` prologue), and
+/// decodes cleanly in `hint` mode, preserve `hint` mode rather than letting a
+/// speculative `BLX` paint it in the wrong instruction set.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefers_alternate_mode(
+    arch: &Architecture,
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    exec_ranges: &[(u64, u64)],
+    field: Option<&ModeField>,
+    entries: &[u64],
+    target: u64,
+    hint: u32,
+    alt_mode: u32,
+) -> bool {
+    let language = kuna_decomp::kuna_langfamily::language_id(&arch.archid);
+    let big_endian = arch
+        .language_family(language)
+        .map_or_else(|| translate.is_big_endian(), |family| family.instruction_big_endian);
+    let loader = arch.translate().loader_rc();
+    let mut ops = Vec::new();
+    prefers_alternate_mode_with_loader(
+        translate,
+        code_space,
+        exec_ranges,
+        &loader,
+        big_endian,
+        field,
+        entries,
+        target,
+        hint,
+        alt_mode,
+        &mut ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefers_alternate_mode_with_loader(
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    exec_ranges: &[(u64, u64)],
+    loader: &RefCell<Box<dyn LoadImage>>,
+    big_endian: bool,
+    field: Option<&ModeField>,
+    entries: &[u64],
+    target: u64,
+    hint: u32,
+    alt_mode: u32,
+    ops: &mut Vec<RawOp>,
+) -> bool {
+    let alt = probe_mode_body(
+        translate,
+        code_space,
+        exec_ranges,
+        loader,
+        big_endian,
+        field,
+        entries,
+        target,
+        alt_mode,
+        ops,
+    );
+    if !alt.clean {
+        return false;
+    }
+    let hint_align = mode_alignment(hint);
+    if !alt.has_prologue && target.is_multiple_of(hint_align) {
+        let mut head = [0u8; 8];
+        let read_len = avail_bytes(exec_ranges, target, 8);
+        let hint_prologue = read_len >= hint_align as usize
+            && read_bytes(loader, code_space, target, &mut head[..read_len])
+            && if hint == 1 {
+                is_thumb_function_prologue(&head[..read_len], big_endian)
+            } else {
+                is_arm_function_prologue(&head[..read_len], big_endian)
+            };
+        if hint_prologue {
+            let native = probe_mode_body(
+                translate,
+                code_space,
+                exec_ranges,
+                loader,
+                big_endian,
+                field,
+                entries,
+                target,
+                hint,
+                ops,
+            );
+            if native.clean {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct ModeProbe {
+    clean: bool,
+    has_prologue: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_mode_body(
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    exec_ranges: &[(u64, u64)],
+    loader: &RefCell<Box<dyn LoadImage>>,
+    big_endian: bool,
+    field: Option<&ModeField>,
+    entries: &[u64],
+    target: u64,
+    mode: u32,
+    ops: &mut Vec<RawOp>,
+) -> ModeProbe {
+    let align = mode_alignment(mode);
+    if !target.is_multiple_of(align) || !in_ranges(exec_ranges, target) {
+        return ModeProbe { clean: false, has_prologue: false };
+    }
+    let mut head = [0u8; 8];
+    let read_len = avail_bytes(exec_ranges, target, 8);
+    let has_prologue = read_len >= align as usize
+        && read_bytes(loader, code_space, target, &mut head[..read_len])
+        && if mode == 1 {
+            is_thumb_function_prologue(&head[..read_len], big_endian)
+        } else {
+            is_arm_function_prologue(&head[..read_len], big_endian)
+        };
+
+    let scope = translate.context_scope();
+    if let Some(scope) = scope.as_ref() {
+        if field.is_some() {
+            let _ = scope.protect_variable(b"TMode");
+        }
+    }
+    let mut mode_override = field.map(|f| f.read_override(translate));
+    if let Some(reads) = mode_override.as_mut() {
+        reads.set(Some(mode));
+    }
+
+    let mut visited: FxHashSet<u64> = FxHashSet::default();
+    let mut worklist: Vec<(u64, bool)> = vec![(target, false)];
+    let mut did_close = false;
+    let mut hit_limit = false;
+    let mut first_raw: Option<([u8; 4], u32)> = None;
+    let mut all_identical = true;
+
+    while let Some((vma, seen_flag_setter)) = worklist.pop() {
+        if !visited.insert(vma) {
+            continue;
+        }
+        if visited.len() > MODE_PROBE_INSNS {
+            hit_limit = true;
+            break;
+        }
+        if !vma.is_multiple_of(align) || !in_ranges(exec_ranges, vma) {
+            return ModeProbe { clean: false, has_prologue };
+        }
+        let Ok(len @ 1..=4) = decode_ops(translate, vma, code_space, ops) else {
+            return ModeProbe { clean: false, has_prologue };
+        };
+        if !span_in_ranges(exec_ranges, vma, u64::from(len)) {
+            return ModeProbe { clean: false, has_prologue };
+        }
+        let mut raw = [0u8; 4];
+        if !read_bytes(loader, code_space, vma, &mut raw[..len as usize]) {
+            return ModeProbe { clean: false, has_prologue };
+        }
+        let bytes = &raw[..len as usize];
+        if !is_plausible_insn(mode, bytes, big_endian) {
+            return ModeProbe { clean: false, has_prologue };
+        }
+
+        let mut next_flag_setter = seen_flag_setter;
+        if mode == 0 && len == 4 {
+            let word = read_u32(bytes, big_endian);
+            if (word >> 28) < 0xe {
+                if !seen_flag_setter {
+                    return ModeProbe { clean: false, has_prologue };
+                }
+            } else if a32_sets_flags(word) {
+                next_flag_setter = true;
+            } else if a32_clobbers_or_ends_flags(word) {
+                next_flag_setter = false;
+            }
+        }
+
+        match first_raw {
+            None => first_raw = Some((raw, len)),
+            Some((prev, prev_len)) => {
+                if prev_len != len || prev[..len as usize] != raw[..len as usize] {
+                    all_identical = false;
+                }
+            }
+        }
+
+        let flow = classify(ops, vma, len);
+        if flow.flow.is_terminal || matches!(flow.flow.kind, FlowKind::ComputedJump) {
+            did_close = true;
+        }
+        if !flow.calls().is_empty() {
+            let commits = translate.last_context_commits();
+            for &ct in flow.calls() {
+                let ct_mode = field.map_or(0, |f| f.successor(ct, mode, &commits));
+                let ct_align = mode_alignment(ct_mode);
+                if !ct.is_multiple_of(ct_align) || !in_ranges(exec_ranges, ct) {
+                    return ModeProbe { clean: false, has_prologue };
+                }
+            }
+        }
+
+        // Push branches before fall-through so DFS visits straight-line runs
+        // (including Thumb-2 IT blocks) in decode order.
+        for &bt in flow.branches() {
+            if !bt.is_multiple_of(align) || !in_ranges(exec_ranges, bt) {
+                return ModeProbe { clean: false, has_prologue };
+            }
+            if visited.contains(&bt) {
+                if !flow.flow.is_conditional && flow.fall_through.is_none() {
+                    did_close = true;
+                }
+                continue;
+            }
+            if bt != target && entries.binary_search(&bt).is_ok() {
+                did_close = true;
+                continue;
+            }
+            worklist.push((bt, next_flag_setter));
+        }
+        if let Some(next) = flow.fall_through {
+            if !visited.contains(&next) {
+                if next != target && entries.binary_search(&next).is_ok() {
+                    if flow.flow.is_call {
+                        did_close = true;
+                        continue;
+                    }
+                    return ModeProbe { clean: false, has_prologue };
+                }
+                worklist.push((next, next_flag_setter));
+            }
+        }
+    }
+
+    let clean = (did_close || hit_limit) && !(visited.len() >= 4 && all_identical);
+    ModeProbe { clean, has_prologue }
 }
 
 /// Whether the straight-line run from `target` in `target_mode` (0 = A32,
@@ -418,8 +690,14 @@ pub(super) fn is_plausible_insn(mode: u32, bytes: &[u8], big_endian: bool) -> bo
             4 => {
                 let first = read_u16(&bytes[..2], big_endian);
                 let second = read_u16(&bytes[2..4], big_endian);
-                // Reject Thumb-2 UDF.W (0xf7f. 0xa...).
-                !((first & 0xfff0) == 0xf7f0 && (second & 0xf000) == 0xa000)
+                // Reject Thumb-2 UDF.W (0xf7f. 0xa...), and architecturally
+                // UNPREDICTABLE PUSH.W with SP/PC or empty list and POP.W with
+                // SP, both LR+PC, or empty list.
+                let udf_w = (first & 0xfff0) == 0xf7f0 && (second & 0xf000) == 0xa000;
+                let bad_push_w = first == 0xe92d && ((second & 0xa000) != 0 || second == 0);
+                let bad_pop_w = first == 0xe8bd
+                    && ((second & 0x2000) != 0 || (second & 0xc000) == 0xc000 || second == 0);
+                !udf_w && !bad_push_w && !bad_pop_w
             }
             _ => false,
         }
@@ -538,8 +816,16 @@ mod tests {
         assert!(is_plausible_insn(1, &[0x10, 0xb5], false));
         assert!(is_plausible_insn(1, &[0x70, 0x47], false));
         assert!(is_plausible_insn(1, &[0x00, 0xf0, 0x04, 0xf8], false));
-        // Thumb-2 UDF.W.
+        // Thumb-2 UDF.W, unpredictable PUSH.W with SP/PC or empty list, and
+        // unpredictable POP.W with SP, both LR+PC, or empty list.
         assert!(!is_plausible_insn(1, &[0xf0, 0xf7, 0x00, 0xa0], false));
+        assert!(!is_plausible_insn(1, &[0x2d, 0xe9, 0x2b, 0xde], false));
+        assert!(!is_plausible_insn(1, &[0x2d, 0xe9, 0x00, 0x20], false));
+        assert!(!is_plausible_insn(1, &[0x2d, 0xe9, 0x00, 0x00], false));
+        assert!(!is_plausible_insn(1, &[0xbd, 0xe8, 0x00, 0xc0], false));
+        assert!(!is_plausible_insn(1, &[0xbd, 0xe8, 0x00, 0x20], false));
+        assert!(is_plausible_insn(1, &[0x2d, 0xe9, 0xf0, 0x41], false));
+        assert!(is_plausible_insn(1, &[0xbd, 0xe8, 0xf0, 0x81], false));
     }
 
     #[test]

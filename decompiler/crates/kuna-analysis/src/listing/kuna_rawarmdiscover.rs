@@ -54,12 +54,13 @@ pub(super) fn discover(
     scratch.protect_variable(b"TMode").ok()?;
     let coverage = proof_coverage(ranges);
     let mut walk = Walk {
-        translate, space, field, hint,
+        arch, translate, space, field, hint,
         ops: Vec::new(), functions: Vec::new(), pending: Vec::new(),
         visited: FxHashSet::default(), covered: BTreeMap::new(),
         visited_functions: FxHashSet::default(),
         decoded_functions: FxHashSet::default(),
-        call_modes: swept.switched,
+        call_modes: swept.call_modes,
+        alt_mode_ok: FxHashMap::default(),
     };
     walk.enqueue_roots(seeds);
     walk.enqueue_mode_roots(&swept.targets);
@@ -93,6 +94,7 @@ pub(super) fn discover(
             &known_entries,
         );
         if !found.is_empty() {
+            walk.call_modes.extend(found.iter().map(|&addr| (addr, hint)));
             walk.enqueue_roots(&found);
             walk.run(&coverage, None, &mut changed_context);
             known_entries.extend(walk.decoded_functions.iter().copied());
@@ -132,7 +134,8 @@ pub(super) fn discover(
         let alternate = alternate_spans(&mode_paints, hint);
         push_entry_stops(&starts, &alternate, &coverage, hint, &mut mode_paints);
         // Only measurement reads a mode the candidate walk's calls committed
-        // at an entry, and only where the proof is silent and they agree.
+        // at an entry, and only where the proof is silent, every call agrees,
+        // and the target bytes prefer that mode over the input mode.
         let proven: FxHashSet<u64> = walk.visited_functions.iter().map(|item| item.location.addr).collect();
         let mut call_modes = std::mem::take(&mut walk.call_modes);
         call_modes.sort_unstable();
@@ -143,6 +146,9 @@ pub(super) fn discover(
                 && entries.binary_search(&addr).is_ok()
                 && !proven.contains(&addr)
                 && !painted(&alternate, addr)
+                && kuna_armsweep::prefers_alternate_mode(
+                    arch, translate, space, &coverage, Some(&field), &starts, addr, hint, value,
+                )
             {
                 entry_modes.push(ContextPaint { addr, end: None, var: "TMode", value });
             }
@@ -210,6 +216,7 @@ fn listing_evidence(
 }
 
 struct Walk<'a> {
+    arch: &'a Architecture,
     translate: &'a dyn Translate,
     space: &'a Rc<AddrSpace>,
     field: ModeField,
@@ -221,8 +228,11 @@ struct Walk<'a> {
     covered: BTreeMap<u64, u32>,
     visited_functions: FxHashSet<Item>,
     decoded_functions: FxHashSet<u64>,
-    /// The `TMode` each direct call of the candidate walk committed at its target.
+    /// Target modes observed by the candidate walk (`BLX` commits plus
+    /// `hint`-mode `BL` calls and indirect `hint`-mode discoveries).
     call_modes: Vec<(u64, u32)>,
+    /// Cached mode-switch plausibility decisions for candidate-walk `BLX`es.
+    alt_mode_ok: FxHashMap<(u64, u32), bool>,
 }
 
 impl Walk<'_> {
@@ -310,15 +320,39 @@ impl Walk<'_> {
                         if !in_exec(coverage, target) {
                             continue;
                         }
-                        let target_mode = self.field.successor(target, mode, &commits);
-                        if proof.is_none() {
-                            if let Some(committed) = self.field.committed(target, &commits) {
-                                self.call_modes.push((target, committed));
-                            }
-                        }
+                        let committed = self.field.committed(target, &commits);
+                        let target_mode = committed.unwrap_or(mode);
                         let target_align = if target_mode == 0 { 4 } else { 2 };
                         if !target.is_multiple_of(target_align) {
                             continue;
+                        }
+                        if proof.is_none() {
+                            if let Some(committed) = committed {
+                                if committed != self.hint {
+                                    let ok = *self
+                                        .alt_mode_ok
+                                        .entry((target, committed))
+                                        .or_insert_with(|| {
+                                            kuna_armsweep::prefers_alternate_mode(
+                                                self.arch,
+                                                self.translate,
+                                                self.space,
+                                                coverage,
+                                                Some(&self.field),
+                                                &[],
+                                                target,
+                                                self.hint,
+                                                committed,
+                                            )
+                                        });
+                                    if !ok {
+                                        continue;
+                                    }
+                                }
+                                self.call_modes.push((target, committed));
+                            } else if target_mode == self.hint {
+                                self.call_modes.push((target, self.hint));
+                            }
                         }
                         let location = ModeAddress { addr: target, mode: target_mode };
                         self.functions.push(Item { location, called: proof.is_some() });
