@@ -222,14 +222,15 @@ impl<'a> A32Tables<'a> {
     }
 }
 
-/// An A32 write to the PC clears bit 0 of an interworking target, which leaves
-/// a table entry or an indexed address as it was.
+/// An A32 write to the PC clears bit 0 (ARMv7 interworking `BXWritePC`) or
+/// bits 0..1 (pre-ARMv7 word-aligned `ALUWritePC`), which leaves a table entry
+/// or an indexed address as it was.
 fn interworking(op: &FullOp, vals: &[(Key, Val)], data: Option<&Rc<AddrSpace>>) -> Option<Val> {
     if op.opcode != OpCode::CPUI_INT_AND {
         return None;
     }
     let (value, mask) = (op.ins.first()?, op.ins.get(1)?);
-    if !is_constant(mask) || mask.offset != 0xffff_fffe {
+    if !is_constant(mask) || !matches!(mask.offset, 0xffff_fffe | 0xffff_fffc) {
         return None;
     }
     match value_of(value, vals, data)? {

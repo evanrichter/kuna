@@ -3196,12 +3196,20 @@ and its literal pool do** (always on;
 one synthetic CODE range contains both code and data. Using instruction
 lengths and successors already retained by the raw `PARTITION_ONLY` Listing,
 the walk follows direct branches and fall-throughs, including paths that leave
-the clip and come back. A call contributes its continuation, not its callee.
-A completed walk ends at the last reached instruction inside the clip,
-including any gaps. An unresolved jump (even with a known conditional skip),
-a missing or truncated instruction, or a successor outside the mapped bytes
-keeps the clip, as do the per-entry limit of 16,384 visits and the shared limit
-of four times the Listing's decoded instruction count.
+the clip and come back. An unconditional branch or fall-through into another
+discovered entry ends the path (as in x86 real mode), while a conditional
+branch into one is followed. A call contributes its continuation, not its
+callee. Guarded inline ARM/Thumb switch tables (`tbb`/`tbh`, A32
+`ldr`/`add pc, [pc, rN, lsl #2]`, compact A32 offset tables, and `adr`/`ldr` +
+`ldr.w pc, [rB, rN, lsl #2]` indexed pointer tables) are followed when every
+entry in the guarded range resolves cleanly, decoding unvisited case
+instructions on demand in the dispatch's mode and retaining an inline table
+inside the clip. A completed walk ends at the last reached instruction inside
+the clip, including any gaps. Any other unresolved jump (even with a known
+conditional skip), a missing or truncated instruction, or a successor outside
+the mapped bytes keeps the clip, as do the per-entry limit of 16,384 visits,
+the shared limit of four times the Listing's decoded instruction count, and the
+shared limit of 262,144 on-demand switch-case decodes.
 
 A measured end then extends over PC-relative references made by the
 function's reached instructions before that end. A load or `adr` address at

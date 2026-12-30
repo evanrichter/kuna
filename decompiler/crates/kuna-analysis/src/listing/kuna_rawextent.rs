@@ -34,35 +34,51 @@
 //!
 //! A raw ARM image's one CODE range holds the firmware's data as well, and a
 //! function's literal pool sits after its last instruction. There the walk
-//! reads only the Listing's own records: a branch the descent left unresolved,
-//! a missing or truncated instruction, or a successor outside the mapped bytes
-//! leaves the entry unmeasured, as does running out of visits. A measured end
-//! is then extended, up to the clip, over each nearby PC-relative load or
-//! address formed by `adr` (a `ldr`/`vldr` from the pool, an `adr` ahead of
-//! `ldrd`), so the pool and the alignment padding before it stay in the
-//! function. Only references within [`POOL_REACH`] of the instruction count.
-//! Code nothing in the flow reaches (an exception landing pad, a
-//! `bx lr` after a tail branch) is past the end. Other raw languages keep the
-//! clip.
+//! reads the Listing's own records: an unconditional branch or fall-through
+//! into another discovered entry ends the path (as in x86 real mode), while a
+//! conditional branch into one is followed. Guarded inline ARM/Thumb switch
+//! tables (`tbb`/`tbh`, A32 `ldr`/`add pc, [pc, rN, lsl #2]`, compact A32
+//! offset tables, and `adr`/`ldr` + `ldr.w pc, [rB, rN, lsl #2]` pointer
+//! tables) are followed when every case in the guarded range resolves cleanly,
+//! decoding unvisited case instructions in the dispatch's mode. Any other
+//! unresolved computed jump, a missing or truncated instruction, or a
+//! successor outside the mapped bytes leaves the entry unmeasured, as does
+//! running out of visits. A measured end is then extended, up to the clip,
+//! over each nearby PC-relative load or address formed by `adr` (a `ldr`/`vldr`
+//! from the pool, an `adr` ahead of `ldrd`), so the pool and the alignment
+//! padding before it stay in the function. Only references within [`POOL_REACH`]
+//! of the instruction count. Code nothing in the flow reaches (an exception
+//! landing pad, a `bx lr` after a tail branch) is past the end. Other raw
+//! languages keep the clip.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use kuna_base::address::Address;
 use kuna_base::space::AddrSpace;
 use kuna_decomp::architecture::Architecture;
-use kuna_decomp::kuna_fasthash::FxHashSet;
+use kuna_decomp::kuna_fasthash::{FxHashMap, FxHashSet};
 use kuna_num::opcodes::OpCode;
 use kuna_num::pcoderaw::VarnodeData;
-use kuna_sleigh::loadimage::LoadImage;
+use kuna_sleigh::kuna_mappedimage::{MappedBytes, MappedRegion};
+use kuna_sleigh::loadimage::{section_flags, LoadImage, LoadImageSection};
 use kuna_sleigh::translate::Translate;
 
 use crate::listing::classify::classify;
 use crate::listing::decode::decode_one;
+use crate::listing::kuna_a32switch::A32Tables;
+use crate::listing::kuna_armwalkmode::ModeField;
 use crate::listing::kuna_dosexit::{self, DosExits, Op};
-use crate::listing::{FlowKind, Listing};
+use crate::listing::kuna_poolref::PoolImage;
+use crate::listing::kuna_switchtable::{
+    self, Key, Val, DEFAULT_MAX_ENTRIES, MAX_TRACKED, MIN_ENTRIES,
+};
+use crate::listing::kuna_thumbswitch;
+use crate::listing::xrefs::{decode as decode_full, FullCapture, FullOp};
+use crate::listing::{FlowKind, FlowType, Listing};
 
 /// Exclusive flow ends keyed by entry, or `None` when the language is neither
 /// x86 real mode nor 32-bit ARM; an unmeasured entry keeps its clip.
@@ -121,12 +137,16 @@ const MAX_VISITS: usize = 1 << 14;
 /// at most one visit per decoded instruction.
 const LISTING_VISIT_MULTIPLIER: usize = 4;
 
+/// Total on-demand switch-case decodes allowed across one [`measure_arm`] call.
+const MAX_SWITCH_DECODES: usize = 1 << 18;
+
 /// The farthest past the instruction that reads it a fixed-address read can
 /// name a word of its function's literal pool.
 const POOL_REACH: u64 = 1 << 13;
 
-/// Use only the raw Listing's instruction and flow records. In particular, a
-/// missing target is not a reason to try a fresh decode in a different context.
+/// Use the raw Listing's instruction and flow records, decoding switch case
+/// instructions on demand in the dispatch's mode when a guarded ARM/Thumb
+/// inline switch table resolves completely.
 pub(super) fn measure_arm(
     arch: &Architecture,
     translate: &dyn Translate,
@@ -141,11 +161,15 @@ pub(super) fn measure_arm(
     let big_endian = arch
         .language_family(language)
         .map_or_else(|| translate.is_big_endian(), |family| family.instruction_big_endian);
+    let mode_field = ModeField::from_arch(arch);
     let ranges = listing.exec_ranges();
     let mut ends = BTreeMap::new();
     let mut seen = FxHashSet::default();
     let mut pending = Vec::new();
+    let mut extra = FxHashMap::default();
+    let mut switch_pool: Option<Option<PoolImage<'static>>> = None;
     let mut remaining = listing.num_instructions().saturating_mul(LISTING_VISIT_MULTIPLIER);
+    let mut switch_remaining = MAX_SWITCH_DECODES;
     for (i, &entry) in entries.iter().enumerate() {
         if remaining == 0 {
             break;
@@ -158,14 +182,17 @@ pub(super) fn measure_arm(
         };
         let bound = entries.get(i + 1).map_or(hi, |&next| hi.min(next));
         if let Some(end) = listing_end(
-            arch, translate, code_space, &loader, big_endian, listing, entry, bound, &mut seen,
-            &mut pending, &mut remaining,
+            arch, translate, code_space, &loader, big_endian, mode_field.as_ref(), listing,
+            entries, entry, bound, &mut seen, &mut pending, &mut extra, &mut switch_pool,
+            &mut remaining, &mut switch_remaining,
         ) {
             let walk = Reached {
                 arch,
                 translate,
                 code_space,
                 listing,
+                extra: &extra,
+                mode_field: mode_field.as_ref(),
                 loader: &loader,
                 reached: &seen,
                 big_endian,
@@ -176,6 +203,27 @@ pub(super) fn measure_arm(
     ends
 }
 
+#[derive(Clone, Copy)]
+struct PendingStep {
+    vma: u64,
+    conditional: bool,
+    switch_mode: Option<u32>,
+}
+
+struct ExtraInsn {
+    len: u32,
+    mode: u32,
+    call_count: usize,
+    flow: FlowType,
+    flows: Vec<u64>,
+    fall_through: Option<u64>,
+}
+
+struct ArmSwitch {
+    targets: Vec<u64>,
+    table_span: Option<(u64, u64)>,
+}
+
 /// Return a shorter end only after all paths close in the decoded graph.
 #[allow(clippy::too_many_arguments)]
 fn listing_end(
@@ -184,28 +232,68 @@ fn listing_end(
     code_space: &Rc<AddrSpace>,
     loader: &RefCell<Box<dyn LoadImage>>,
     big_endian: bool,
+    mode_field: Option<&ModeField>,
     listing: &Listing,
+    entries: &[u64],
     entry: u64,
     bound: u64,
     seen: &mut FxHashSet<u64>,
-    pending: &mut Vec<u64>,
+    pending: &mut Vec<PendingStep>,
+    extra: &mut FxHashMap<u64, ExtraInsn>,
+    switch_pool: &mut Option<Option<PoolImage<'static>>>,
     remaining: &mut usize,
+    switch_remaining: &mut usize,
 ) -> Option<u64> {
     seen.clear();
     pending.clear();
-    pending.push(entry);
+    extra.clear();
+    pending.push(PendingStep { vma: entry, conditional: false, switch_mode: None });
     let mut end = entry;
-    while let Some(vma) = pending.pop() {
+    while let Some(step) = pending.pop() {
+        let vma = step.vma;
+        if vma != entry && !step.conditional && entries.binary_search(&vma).is_ok() {
+            continue;
+        }
         if !seen.insert(vma) {
             continue;
         }
-        if seen.len() > MAX_VISITS || *remaining == 0 {
+        if seen.len() > MAX_VISITS {
             return None;
         }
-        *remaining -= 1;
-        let insn = listing.instruction_at(vma)?;
-        let next = vma.checked_add(u64::from(insn.len))?;
-        if insn.len == 0
+
+        let (len, flow, calls_len, branches, fall_through, insn_mode, next_switch_mode) =
+            if let Some(insn) = listing.instruction_at(vma) {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                (
+                    insn.len,
+                    insn.flow,
+                    insn.calls().len(),
+                    insn.branches().to_vec(),
+                    insn.fall_through,
+                    None,
+                    None,
+                )
+            } else {
+                let mode = step.switch_mode?;
+                if *switch_remaining == 0 {
+                    return None;
+                }
+                *switch_remaining -= 1;
+                let decoded = decode_switch_insn(translate, code_space, mode_field, listing.exec_ranges(), vma, mode)?;
+                let len = decoded.len;
+                let flow = decoded.flow;
+                let calls_len = decoded.call_count;
+                let branches = decoded.flows[decoded.call_count..].to_vec();
+                let fall_through = decoded.fall_through;
+                extra.insert(vma, decoded);
+                (len, flow, calls_len, branches, fall_through, Some(mode), Some(mode))
+            };
+
+        let next = vma.checked_add(u64::from(len))?;
+        if len == 0
             || !listing.exec_ranges().iter().any(|&(lo, hi)| lo <= vma && next <= hi)
         {
             return None;
@@ -217,33 +305,450 @@ fn listing_end(
             }
         }
 
-        let flow = insn.flow;
         if flow.is_call
             && (flow.is_terminal
-                || insn.fall_through.is_none()
-                || (flow.kind == FlowKind::Call && insn.calls().len() != 1))
+                || fall_through.is_none()
+                || (flow.kind == FlowKind::Call && calls_len != 1))
         {
             return None;
         }
         let literal_tail_jump = flow.kind == FlowKind::ComputedJump
-            && insn.branches().is_empty()
-            && insn.len == 4
+            && branches.is_empty()
+            && len == 4
             && is_arm_literal_tail_jump(
-                arch, translate, code_space, loader, big_endian, vma, entry, bound,
+                arch, translate, code_space, loader, big_endian, vma, insn_mode, entry, bound,
             );
-        if (!literal_tail_jump && flow.is_computed && flow.kind != FlowKind::ComputedCall)
-            || (!literal_tail_jump
+        let mut resolved_switch = false;
+        if !literal_tail_jump
+            && flow.kind == FlowKind::ComputedJump
+            && len == 4
+            && branches.iter().all(|&t| t == next)
+        {
+            let dispatch_mode = insn_mode.unwrap_or_else(|| arm_tmode(arch, code_space, vma));
+            let pool = switch_pool
+                .get_or_insert_with(|| {
+                    raw_switch_pool(loader, code_space, listing.exec_ranges(), !translate.is_big_endian())
+                })
+                .as_ref();
+            if let Some(sw) = pool.and_then(|pool| {
+                resolve_arm_switch(
+                    arch, translate, code_space, listing, extra, mode_field, pool, vma, dispatch_mode,
+                )
+            }) {
+                if let Some((table_lo, table_hi)) = sw.table_span {
+                    if (entry..bound).contains(&table_lo) {
+                        end = end.max(table_hi.min(bound));
+                        if end >= bound {
+                            return None;
+                        }
+                    }
+                }
+                for target in sw.targets {
+                    pending.push(PendingStep {
+                        vma: target,
+                        conditional: false,
+                        switch_mode: Some(dispatch_mode),
+                    });
+                }
+                resolved_switch = true;
+            }
+        }
+        let handled_computed = literal_tail_jump || resolved_switch;
+        if (!handled_computed && flow.is_computed && flow.kind != FlowKind::ComputedCall)
+            || (!handled_computed
                 && !flow.is_terminal
-                && insn.branches().is_empty()
-                && insn.fall_through.is_none())
-            || (flow.is_conditional && insn.fall_through.is_none() && !insn.branches().contains(&next))
+                && branches.is_empty()
+                && fall_through.is_none())
+            || (flow.is_conditional && fall_through.is_none() && !branches.contains(&next))
         {
             return None;
         }
-        pending.extend(insn.branches().iter().copied());
-        pending.extend(insn.fall_through);
+        for target in branches {
+            pending.push(PendingStep {
+                vma: target,
+                conditional: flow.is_conditional,
+                switch_mode: next_switch_mode,
+            });
+        }
+        if let Some(fall) = fall_through {
+            pending.push(PendingStep {
+                vma: fall,
+                conditional: false,
+                switch_mode: next_switch_mode,
+            });
+        }
     }
     Some(end)
+}
+
+fn arm_tmode(arch: &Architecture, code_space: &Rc<AddrSpace>, vma: u64) -> u32 {
+    let at = Address::new(Rc::clone(code_space), vma);
+    u32::from(arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1))
+}
+
+fn decode_switch_insn(
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    mode_field: Option<&ModeField>,
+    exec_ranges: &[(u64, u64)],
+    vma: u64,
+    mode: u32,
+) -> Option<ExtraInsn> {
+    let align = if mode == 0 { 4 } else { 2 };
+    if !vma.is_multiple_of(align) || !exec_ranges.iter().any(|&(lo, hi)| lo <= vma && vma < hi) {
+        return None;
+    }
+    let mut reads = mode_field.map(|field| field.read_override(translate));
+    if let Some(reads) = &mut reads {
+        reads.set(Some(mode));
+    }
+    let decoded = decode_one(translate, vma, code_space, false, false).ok()?;
+    if decoded.len == 0 {
+        return None;
+    }
+    let next = vma.checked_add(u64::from(decoded.len))?;
+    if !exec_ranges.iter().any(|&(lo, hi)| lo <= vma && next <= hi) {
+        return None;
+    }
+    let c = classify(&decoded.ops, vma, decoded.len);
+    Some(ExtraInsn {
+        len: decoded.len,
+        mode,
+        call_count: c.call_count,
+        flow: c.flow,
+        flows: c.flows,
+        fall_through: c.fall_through,
+    })
+}
+
+/// Cap the fallback read-only byte copy for `RawLoadImage` (which does not
+/// expose `shared_bytes`) so a huge sparse image cannot exhaust memory.
+const MAX_RAW_POOL_BYTES: u64 = 64 << 20;
+
+fn raw_switch_pool(
+    loader: &RefCell<Box<dyn LoadImage>>,
+    code_space: &Rc<AddrSpace>,
+    exec_ranges: &[(u64, u64)],
+    little_endian: bool,
+) -> Option<PoolImage<'static>> {
+    let mut ranges = exec_ranges.to_vec();
+    let shared = {
+        let loader = loader.try_borrow().ok()?;
+        let shared = loader.shared_bytes();
+        if shared.is_some() {
+            loader.open_section_info();
+            let mut rec = LoadImageSection::default();
+            loop {
+                let more = loader.get_next_section(&mut rec);
+                if rec.size > 0
+                    && rec.flags & (section_flags::NOLOAD | section_flags::UNALLOC) == 0
+                    && rec.flags & (section_flags::READONLY | section_flags::CODE) != 0
+                {
+                    let lo = rec.address.get_offset();
+                    if let Some(hi) = lo.checked_add(rec.size) {
+                        ranges.push((lo, hi));
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            loader.close_section_info();
+        }
+        shared
+    };
+    merge_ranges(&mut ranges);
+    if let Some(image) = shared {
+        return PoolImage::from_loaded(ranges, image, 4, little_endian);
+    }
+    let mut total = 0u64;
+    let mut regions = Vec::with_capacity(ranges.len());
+    let mut loader = loader.try_borrow_mut().ok()?;
+    for &(lo, hi) in &ranges {
+        let len = hi.saturating_sub(lo);
+        if len == 0 {
+            continue;
+        }
+        total = total.checked_add(len)?;
+        if total > MAX_RAW_POOL_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; usize::try_from(len).ok()?];
+        let at = Address::new(Rc::clone(code_space), lo);
+        loader.load_fill(&mut buf, &at).ok()?;
+        regions.push(MappedRegion::bytes(lo, buf));
+    }
+    let image = Arc::new(MappedBytes::new(regions).ok()?);
+    PoolImage::from_loaded(ranges, image, 4, little_endian)
+}
+
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(lo, hi)| lo < hi);
+    ranges.sort_unstable();
+    let mut out = 0;
+    for i in 0..ranges.len() {
+        let (lo, hi) = ranges[i];
+        if out != 0 && lo <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(hi);
+        } else {
+            ranges[out] = (lo, hi);
+            out += 1;
+        }
+    }
+    ranges.truncate(out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_arm_switch(
+    arch: &Architecture,
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    listing: &Listing,
+    extra: &FxHashMap<u64, ExtraInsn>,
+    mode_field: Option<&ModeField>,
+    pool: &PoolImage<'_>,
+    vma: u64,
+    mode: u32,
+) -> Option<ArmSwitch> {
+    let mut reads = mode_field.map(|field| field.read_override(translate));
+    if let Some(reads) = &mut reads {
+        reads.set(Some(mode));
+    }
+    let exec = listing.exec_ranges();
+    let decoded = |at: u64| listing.instruction_at(at).is_some() || extra.contains_key(&at);
+    let max_entries = match arch.max_jumptable_size as usize {
+        0 => DEFAULT_MAX_ENTRIES,
+        n => n,
+    };
+    let data = arch.manage().get_default_data_space().cloned();
+    if mode == 1 {
+        let (targets, stated) = kuna_thumbswitch::targets_in(
+            pool, data.as_ref(), max_entries, translate, code_space, exec, &decoded, vma,
+        );
+        if let Some(cases) = stated.filter(|&n| n >= MIN_ENTRIES && n <= max_entries && targets.len() == n) {
+            let _ = cases;
+            return Some(ArmSwitch { targets, table_span: None });
+        }
+        return resolve_indexed_word_switch(
+            translate, code_space, data.as_ref(), exec, &decoded, pool, vma, true, max_entries,
+        );
+    }
+    let a32 = A32Tables::new(arch, pool);
+    let read = a32.targets(translate, code_space, exec, &decoded, vma);
+    if let Some(cases) = read.stated.filter(|&n| n >= MIN_ENTRIES && n <= max_entries && read.cases.len() == n) {
+        let table_lo = vma.wrapping_add(8);
+        let table_span = (cases as u64)
+            .checked_mul(4)
+            .and_then(|bytes| table_lo.checked_add(bytes))
+            .map(|table_hi| (table_lo, table_hi));
+        return Some(ArmSwitch { targets: read.cases, table_span });
+    }
+    let compact = a32.compact_targets(translate, code_space, exec, &decoded, vma);
+    if compact.stated.is_some_and(|n| n >= MIN_ENTRIES && n <= max_entries && compact.cases.len() == n) {
+        return Some(ArmSwitch { targets: compact.cases, table_span: None });
+    }
+    resolve_indexed_word_switch(
+        translate, code_space, data.as_ref(), exec, &decoded, pool, vma, false, max_entries,
+    )
+}
+
+/// Resolve a guarded indexed pointer-table switch (`adr`/`ldr rB, table;
+/// ldr.w pc, [rB, rI, lsl #2]` in Thumb-2, or `adr`/`ldr rB, table; ldr pc,
+/// [rB, rI, lsl #2]` in A32) when every entry in the guarded range is a valid
+/// code target in the dispatch's executable range.
+#[allow(clippy::too_many_arguments)]
+fn resolve_indexed_word_switch(
+    translate: &dyn Translate,
+    code_space: &Rc<AddrSpace>,
+    data: Option<&Rc<AddrSpace>>,
+    exec: &[(u64, u64)],
+    decoded: &dyn Fn(u64) -> bool,
+    pool: &PoolImage<'_>,
+    from: u64,
+    thumb: bool,
+    max_entries: usize,
+) -> Option<ArmSwitch> {
+    let &section = exec.iter().find(|&&(lo, hi)| from >= lo && from < hi)?;
+    let mut dispatch_cap = FullCapture::default();
+    if decode_full(translate, from, code_space, &mut dispatch_cap) != Some(4) {
+        return None;
+    }
+    if dispatch_cap.ops().iter().any(|op| op.opcode == OpCode::CPUI_CBRANCH) {
+        return None;
+    }
+
+    // Collect up to 3 decoded predecessors so `adr`/`ldr` setting the base
+    // register folds whether it sits before or after `bhi`/`bcs`.
+    let mut pre: Vec<(u64, Vec<FullOp>)> = Vec::new();
+    let mut cur = from;
+    let mut cap = FullCapture::default();
+    for _ in 0..3 {
+        let Some(prev) = [2u64, 4].iter().filter_map(|&d| cur.checked_sub(d)).find(|&at| decoded(at)) else {
+            break;
+        };
+        let Some(len) = decode_full(translate, prev, code_space, &mut cap) else {
+            break;
+        };
+        if prev + u64::from(len) != cur {
+            break;
+        }
+        if cap.ops().iter().any(|op| {
+            matches!(
+                op.opcode,
+                OpCode::CPUI_BRANCH
+                    | OpCode::CPUI_BRANCHIND
+                    | OpCode::CPUI_CALL
+                    | OpCode::CPUI_CALLIND
+                    | OpCode::CPUI_RETURN
+            )
+        }) {
+            break;
+        }
+        pre.push((prev, cap.ops().to_vec()));
+        cur = prev;
+    }
+    pre.reverse();
+
+    let mut vals: Vec<(Key, Val)> = Vec::new();
+    for (_, ops) in &pre {
+        for op in ops {
+            if op.opcode == OpCode::CPUI_CBRANCH {
+                continue;
+            }
+            let folded = fold_with_direct_pool(op, &vals, data, pool);
+            let Some(out) = &op.out else { continue };
+            let key = kuna_switchtable::key_of(out, data);
+            kuna_switchtable::invalidate(&mut vals, key);
+            if let (Some(key), Some(val)) = (key, folded) {
+                if vals.len() < MAX_TRACKED {
+                    vals.push((key, val));
+                }
+            }
+        }
+    }
+
+    let mut index: Option<Key> = None;
+    let mut scaled = false;
+    let mut table_addr: Option<u64> = None;
+    for op in dispatch_cap.ops() {
+        if op.opcode == OpCode::CPUI_BRANCHIND {
+            if let Some(Val::Entry { table, width: 4, .. }) =
+                op.ins.first().and_then(|vn| kuna_switchtable::value_of(vn, &vals, data))
+            {
+                table_addr = Some(table);
+            }
+            break;
+        }
+        if index.is_none()
+            && matches!(op.opcode, OpCode::CPUI_INT_LEFT | OpCode::CPUI_INT_MULT)
+        {
+            index = op
+                .ins
+                .iter()
+                .filter(|vn| kuna_switchtable::value_of(vn, &vals, data).is_none())
+                .find_map(|vn| kuna_switchtable::key_of(vn, data).filter(|k| matches!(k, Key::Reg(..))));
+            let by = op.ins.get(1).filter(|vn| kuna_switchtable::is_constant(vn)).map(|vn| vn.offset);
+            scaled = matches!((op.opcode, by), (OpCode::CPUI_INT_LEFT, Some(2)) | (OpCode::CPUI_INT_MULT, Some(4)));
+        }
+        let folded = interworking_entry(op, &vals, data)
+            .or_else(|| fold_with_direct_pool(op, &vals, data, pool));
+        let Some(out) = &op.out else { continue };
+        let key = kuna_switchtable::key_of(out, data);
+        kuna_switchtable::invalidate(&mut vals, key);
+        if let (Some(key), Some(val)) = (key, folded) {
+            if vals.len() < MAX_TRACKED {
+                vals.push((key, val));
+            }
+        }
+    }
+
+    let table = table_addr?;
+    let index = index.filter(|_| scaled)?;
+    let cases = kuna_thumbswitch::guard_cases(translate, code_space, data, decoded, from, index, None)
+        .ok()
+        .or_else(|| {
+            // Allow one extra instruction (e.g. `cmp; extra; bhi; adr; ldr.w pc`)
+            // when the immediately preceding instruction touches neither `index`
+            // nor the comparison flags.
+            let &(prev_addr, ref prev_ops) = pre.last()?;
+            let clean = !prev_ops.iter().any(|op| {
+                op.opcode == OpCode::CPUI_CBRANCH
+                    || op.out.as_ref().and_then(|o| kuna_switchtable::key_of(o, data)).is_some_and(|k| {
+                        kuna_switchtable::keys_overlap(k, index)
+                    })
+            });
+            clean
+                .then(|| {
+                    kuna_thumbswitch::guard_cases(translate, code_space, data, decoded, prev_addr, index, None)
+                        .ok()
+                })
+                .flatten()
+        })?;
+    if cases < MIN_ENTRIES || cases > max_entries {
+        return None;
+    }
+
+    let table_end = (cases as u64).checked_mul(4).and_then(|bytes| table.checked_add(bytes))?;
+    let mut targets = Vec::with_capacity(cases);
+    for i in 0..cases as u64 {
+        let word = pool.word_at(table.checked_add(4 * i)?)?;
+        let target = if thumb {
+            if word & 1 == 0 {
+                return None;
+            }
+            word & !1
+        } else {
+            if word & 3 != 0 {
+                return None;
+            }
+            word
+        };
+        if target < section.0 || target >= section.1 {
+            return None;
+        }
+        targets.push(target);
+    }
+    Some(ArmSwitch { targets, table_span: Some((table, table_end)) })
+}
+
+fn fold_with_direct_pool(
+    op: &FullOp,
+    vals: &[(Key, Val)],
+    data: Option<&Rc<AddrSpace>>,
+    pool: &PoolImage<'_>,
+) -> Option<Val> {
+    if op.opcode == OpCode::CPUI_COPY {
+        if let Some(vn) = op.ins.first() {
+            if vn.size == 4
+                && data.is_some_and(|d| vn.space.as_ref().is_some_and(|s| Rc::ptr_eq(s, d)))
+            {
+                return pool.word_at(vn.offset).map(Val::Const);
+            }
+        }
+    }
+    kuna_switchtable::fold(op, vals, data, pool)
+}
+
+fn interworking_entry(
+    op: &FullOp,
+    vals: &[(Key, Val)],
+    data: Option<&Rc<AddrSpace>>,
+) -> Option<Val> {
+    if op.opcode != OpCode::CPUI_INT_AND {
+        return None;
+    }
+    let (a, b) = (op.ins.first()?, op.ins.get(1)?);
+    let value = if kuna_switchtable::is_constant(b) && matches!(b.offset, 0xffff_fffe | 0xffff_fffc) {
+        a
+    } else if kuna_switchtable::is_constant(a) && matches!(a.offset, 0xffff_fffe | 0xffff_fffc) {
+        b
+    } else {
+        return None;
+    };
+    match kuna_switchtable::value_of(value, vals, data)? {
+        v @ (Val::Entry { .. } | Val::Indexed(_)) => Some(v),
+        _ => None,
+    }
 }
 
 /// Whether the 4-byte instruction at `vma` is an A32 `ldr{cond} pc, [pc, #±imm12]`
@@ -257,6 +762,7 @@ fn is_arm_literal_tail_jump(
     loader: &RefCell<Box<dyn LoadImage>>,
     big_endian: bool,
     vma: u64,
+    mode_override: Option<u32>,
     entry: u64,
     bound: u64,
 ) -> bool {
@@ -265,7 +771,10 @@ fn is_arm_literal_tail_jump(
     if !loader.try_borrow_mut().is_ok_and(|mut loader| loader.load_fill(&mut raw, &at).is_ok()) {
         return false;
     }
-    let thumb = arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1);
+    let thumb = mode_override.map_or_else(
+        || arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1),
+        |m| m == 1,
+    );
     let pool_addr = if thumb {
         let half = |i: usize| {
             let pair = [raw[i], raw[i + 1]];
@@ -308,6 +817,8 @@ struct Reached<'a> {
     translate: &'a dyn Translate,
     code_space: &'a Rc<AddrSpace>,
     listing: &'a Listing,
+    extra: &'a FxHashMap<u64, ExtraInsn>,
+    mode_field: Option<&'a ModeField>,
     loader: &'a RefCell<Box<dyn LoadImage>>,
     reached: &'a FxHashSet<u64>,
     big_endian: bool,
@@ -336,9 +847,15 @@ impl Reached<'_> {
             }
         };
         for &vma in self.reached.iter().filter(|&&vma| (entry..end).contains(&vma)) {
-            let Some(insn) = self.listing.instruction_at(vma) else { continue };
+            let (insn_len, override_mode) = if let Some(insn) = self.listing.instruction_at(vma) {
+                (insn.len, None)
+            } else if let Some(insn) = self.extra.get(&vma) {
+                (insn.len, Some(insn.mode))
+            } else {
+                continue;
+            };
             let offset = (vma - entry) as usize;
-            let len = insn.len as usize;
+            let len = insn_len as usize;
             let bytes = match body.get(offset..offset + len) {
                 Some(bytes) => bytes,
                 None => {
@@ -350,16 +867,26 @@ impl Reached<'_> {
                 }
             };
             match pc_form(bytes, self.big_endian, vma, || {
-                let at = Address::new(Rc::clone(self.code_space), vma);
-                self.arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1)
+                override_mode.map_or_else(
+                    || {
+                        let at = Address::new(Rc::clone(self.code_space), vma);
+                        self.arch.with_context_db(|db| db.get_variable_value(b"TMode", &at).ok()) == Some(1)
+                    },
+                    |mode| mode == 1,
+                )
             }) {
                 PcForm::None => {}
                 PcForm::Ref(at, width) => extend(vma, at, width),
                 PcForm::Decode { adr } => {
+                    let mut reads = override_mode
+                        .and_then(|_| self.mode_field.map(|field| field.read_override(self.translate)));
+                    if let (Some(reads), Some(mode)) = (&mut reads, override_mode) {
+                        reads.set(Some(mode));
+                    }
                     let Some((len, ops)) = kuna_dosexit::decode_sized(self.translate, self.code_space, vma) else {
                         continue;
                     };
-                    if len == insn.len {
+                    if len == insn_len {
                         fixed_refs(&ops, self.code_space, adr, |at, width| extend(vma, at, width));
                     }
                 }
