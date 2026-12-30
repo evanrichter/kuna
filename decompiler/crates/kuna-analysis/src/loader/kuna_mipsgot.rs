@@ -51,16 +51,92 @@ struct Got<'a> {
     little_endian: bool,
 }
 
+/// Primary GOT layout and bounds for MIPS GOT-call resolution.
+pub(crate) struct PrimaryGot<'a> {
+    pub(crate) base: u64,
+    pub(crate) local: u64,
+    pub(crate) gotsym: u64,
+    pub(crate) symtabno: Option<u64>,
+    pub(crate) ptr: u64,
+    pub(crate) little_endian: bool,
+    pub(crate) is_followed: bool,
+    bytes: &'a [u8],
+}
+
+impl<'a> PrimaryGot<'a> {
+    /// Read the primary GOT from `.dynamic`/`.got`, or from `PT_DYNAMIC`/`PT_LOAD`
+    /// when section headers are absent.
+    pub(crate) fn read_any(file: &'a object::File<'a>) -> Option<Self> {
+        let got = Got::read_with_phdr_fallback(file, true)?;
+        let is_followed = got.is_followed(file);
+        Some(PrimaryGot {
+            base: got.layout.base,
+            local: got.layout.local,
+            gotsym: got.layout.gotsym,
+            symtabno: got.layout.symtabno,
+            ptr: got.ptr,
+            little_endian: got.little_endian,
+            is_followed,
+            bytes: got.bytes,
+        })
+    }
+
+    /// Global `$gp` for a single-GOT MIPS image (`DT_PLTGOT + 0x7ff0`).
+    pub(crate) fn global_gp(&self) -> Option<u64> {
+        (!self.is_followed).then(|| self.base.wrapping_add(GP_BIAS as u64))
+    }
+
+    /// First local GOT index carrying a real address (skipping entry 0, and
+    /// entry 1 when its MSB marks the GNU module pointer).
+    pub(crate) fn first_local_index(&self) -> u64 {
+        let module_ptr = self.word(1).is_some_and(|w| w >> (self.ptr * 8 - 1) != 0);
+        if module_ptr { 2 } else { 1 }
+    }
+
+    /// Total number of entries in the primary GOT, when bounded by `DT_MIPS_SYMTABNO`
+    /// or the available backing bytes.
+    pub(crate) fn entry_count(&self) -> u64 {
+        let max_by_bytes = (self.bytes.len() as u64) / self.ptr;
+        match self.symtabno {
+            Some(n) => self.local.saturating_add(n.saturating_sub(self.gotsym)).min(max_by_bytes),
+            None => max_by_bytes,
+        }
+    }
+
+    pub(crate) fn word(&self, index: u64) -> Option<u64> {
+        let at = usize::try_from(index.checked_mul(self.ptr)?).ok()?;
+        Some(uint(self.bytes.get(at..at.checked_add(self.ptr as usize)?)?, self.little_endian))
+    }
+
+    /// Read the primary-GOT slot at `slot_vma`, returning `(index, word)` when
+    /// it is a valid non-reserved primary GOT entry.
+    pub(crate) fn slot_at(&self, slot_vma: u64) -> Option<(u64, u64)> {
+        let delta = slot_vma.checked_sub(self.base)?;
+        if delta % self.ptr != 0 {
+            return None;
+        }
+        let index = delta / self.ptr;
+        if index < self.first_local_index() || index >= self.entry_count() {
+            return None;
+        }
+        Some((index, self.word(index)?))
+    }
+}
+
 impl<'a> Got<'a> {
     /// `None` off-MIPS, for a relocatable object, or without the `DT_MIPS_*` tags.
-    fn read(file: &'a object::File) -> Option<Self> {
+    fn read(file: &'a object::File<'a>) -> Option<Self> {
+        Self::read_with_phdr_fallback(file, false)
+    }
+
+    fn read_with_phdr_fallback(file: &'a object::File<'a>, allow_phdr_fallback: bool) -> Option<Self> {
         if !matches!(file.architecture(), Architecture::Mips | Architecture::Mips64 | Architecture::Mips64_N32)
             || file.kind() == object::ObjectKind::Relocatable
         {
             return None;
         }
-        let layout = layout(file)?;
-        let bytes = got_bytes(file, layout.base)?;
+        let layout = layout(file, allow_phdr_fallback)?;
+        let bytes = got_bytes(file, layout.base, allow_phdr_fallback)?;
         Some(Got { layout, bytes, ptr: if file.is_64() { 8 } else { 4 }, little_endian: file.is_little_endian() })
     }
 
@@ -77,7 +153,10 @@ impl<'a> Got<'a> {
         let start = self.layout.local.saturating_add(globals).saturating_mul(self.ptr).saturating_add(self.layout.base);
         let end = self.layout.base.saturating_add(self.bytes.len() as u64);
         let relative = |flags| matches!(flags, object::RelocationFlags::Elf { r_type } if r_type & 0xff == R_MIPS_REL32);
-        file.dynamic_relocations().is_some_and(|mut relocs| relocs.any(|(at, r)| (start..end).contains(&at) && relative(r.flags())))
+        if let Some(mut relocs) = file.dynamic_relocations() {
+            return relocs.any(|(at, r)| (start..end).contains(&at) && relative(r.flags()));
+        }
+        false
     }
 
     /// The local entries that hold a link-time address, as `(index, word)`.
@@ -92,14 +171,16 @@ impl<'a> Got<'a> {
 /// an address the image defines, ascending and coalesced. Empty off-MIPS, for a
 /// relocatable object, or without the `DT_MIPS_*` tags.
 pub fn const_ranges(file: &object::File) -> Vec<(u64, u64)> {
-    let Some(got) = Got::read(file) else { return Vec::new() };
+    let Some(got) = Got::read_with_phdr_fallback(file, true) else { return Vec::new() };
     let (layout, ptr) = (&got.layout, got.ptr);
     let slot_of = |index: u64| layout.base.wrapping_add(index * ptr);
 
     let mut slots: Vec<u64> = got.local_entries().map(|(i, _)| slot_of(i)).collect();
 
     let mut defined: Vec<(u64, u64)> = Vec::new();
+    let mut saw_dynsym = false;
     for sym in file.dynamic_symbols() {
+        saw_dynsym = true;
         let index = sym.index().0 as u64;
         if index < layout.gotsym || layout.symtabno.is_some_and(|n| index >= n) {
             continue;
@@ -110,6 +191,22 @@ pub fn const_ranges(file: &object::File) -> Vec<(u64, u64)> {
         }
         if let Some(got_index) = layout.local.checked_add(index - layout.gotsym) {
             defined.push((got_index, sym.address()));
+        }
+    }
+    if !saw_dynsym && file.sections().next().is_none() {
+        for sym in super::elf_dynseg::dynamic_symbols(file) {
+            let index = sym.index as u64;
+            if index < layout.gotsym || layout.symtabno.is_some_and(|n| index >= n) {
+                continue;
+            }
+            if !(1..object::elf::SHN_LORESERVE).contains(&sym.st_shndx)
+                || matches!(sym.st_type(), STT_TLS | STT_GNU_IFUNC)
+            {
+                continue;
+            }
+            if let Some(got_index) = layout.local.checked_add(index - layout.gotsym) {
+                defined.push((got_index, sym.addr));
+            }
         }
     }
     for (got_index, value) in defined {
@@ -161,27 +258,41 @@ pub(crate) fn is_plain_mips(file: &object::File) -> bool {
 }
 
 /// `DT_PLTGOT`, `DT_MIPS_LOCAL_GOTNO`, `DT_MIPS_GOTSYM` and `DT_MIPS_SYMTABNO`
-/// from the `.dynamic` section; `None` without the first three.
-fn layout(file: &object::File) -> Option<Layout> {
+/// from the `.dynamic` section (or `PT_DYNAMIC` when `allow_phdr_fallback` and
+/// section headers are absent); `None` without the first three.
+fn layout(file: &object::File, allow_phdr_fallback: bool) -> Option<Layout> {
     const DT_NULL: u64 = 0;
     const DT_PLTGOT: u64 = 3;
     const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
     const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
     const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
 
-    let data = file.section_by_name(".dynamic")?.data().ok()?;
-    let width = if file.is_64() { 8 } else { 4 };
-    let le = file.is_little_endian();
     let (mut base, mut local, mut gotsym, mut symtabno) = (None, None, None, None);
-    for entry in data.chunks_exact(width * 2) {
-        let (tag, val) = (uint(&entry[..width], le), uint(&entry[width..], le));
-        match tag {
-            DT_NULL => break,
-            DT_PLTGOT => base = Some(val),
-            DT_MIPS_LOCAL_GOTNO => local = Some(val),
-            DT_MIPS_GOTSYM => gotsym = Some(val),
-            DT_MIPS_SYMTABNO => symtabno = Some(val),
-            _ => {}
+    if let Some(sec) = file.section_by_name(".dynamic") {
+        let data = sec.data().ok()?;
+        let width = if file.is_64() { 8 } else { 4 };
+        let le = file.is_little_endian();
+        for entry in data.chunks_exact(width * 2) {
+            let (tag, val) = (uint(&entry[..width], le), uint(&entry[width..], le));
+            match tag {
+                DT_NULL => break,
+                DT_PLTGOT => base = Some(val),
+                DT_MIPS_LOCAL_GOTNO => local = Some(val),
+                DT_MIPS_GOTSYM => gotsym = Some(val),
+                DT_MIPS_SYMTABNO => symtabno = Some(val),
+                _ => {}
+            }
+        }
+    } else if allow_phdr_fallback && file.sections().next().is_none() {
+        for (tag, val) in super::kuna_dynrelocs::dynamic_entries(file) {
+            match tag as u64 {
+                DT_NULL => break,
+                DT_PLTGOT => base = Some(val),
+                DT_MIPS_LOCAL_GOTNO => local = Some(val),
+                DT_MIPS_GOTSYM => gotsym = Some(val),
+                DT_MIPS_SYMTABNO => symtabno = Some(val),
+                _ => {}
+            }
         }
     }
     Some(Layout { base: base?, local: local?, gotsym: gotsym?, symtabno })
@@ -189,15 +300,25 @@ fn layout(file: &object::File) -> Option<Layout> {
 
 /// The bytes from `base` to the end of the allocated section holding it, so no
 /// entry is read past the GOT's own section however large the counts claim.
-fn got_bytes<'a>(file: &'a object::File, base: u64) -> Option<&'a [u8]> {
+/// Falls back to the containing `PT_LOAD` segment when `allow_phdr_fallback`
+/// and section headers are absent.
+fn got_bytes<'a>(file: &'a object::File<'a>, base: u64, allow_phdr_fallback: bool) -> Option<&'a [u8]> {
     const SHF_ALLOC: u64 = 2;
-    let sec = file.sections().find(|s| {
-        matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & SHF_ALLOC != 0)
+    let mut has_sections = false;
+    for s in file.sections() {
+        has_sections = true;
+        if matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & SHF_ALLOC != 0)
             && base >= s.address()
             && base - s.address() < s.size()
-    })?;
-    let data = sec.data().ok()?;
-    data.get(usize::try_from(base - sec.address()).ok()?..)
+        {
+            let data = s.data().ok()?;
+            return data.get(usize::try_from(base - s.address()).ok()?..);
+        }
+    }
+    if allow_phdr_fallback && !has_sections {
+        return super::elf_dynseg::load_tail_at(file, base);
+    }
+    None
 }
 
 fn uint(bytes: &[u8], le: bool) -> u64 {

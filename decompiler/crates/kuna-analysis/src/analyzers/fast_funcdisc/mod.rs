@@ -58,13 +58,22 @@ pub fn pointer_table_seeds(
     }
 
     let ptr_size = if file.is_64() { 8 } else { 4 };
-    let tables = crate::addrtable::scan_address_tables(file, 2, ptr_size);
+    let tables = crate::addrtable::scan_address_tables_with_skip(file, 2, ptr_size, |slot| {
+        !listing.is_undefined(slot)
+    });
+    let mut candidates = pointer_candidates(tables);
+    if matches!(
+        file.architecture(),
+        object::Architecture::Mips | object::Architecture::Mips64 | object::Architecture::Mips64_N32
+    ) {
+        candidates.retain(|&target| target & 3 == 0);
+    }
     crate::aif::validate_pointer_targets(
         listing,
         translate,
         code_space,
         listing.exec_ranges(),
-        pointer_candidates(tables),
+        candidates,
     )
 }
 

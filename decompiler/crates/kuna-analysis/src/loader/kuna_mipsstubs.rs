@@ -59,11 +59,17 @@ pub fn linkage(file: &object::File<'_>) -> Option<MipsLinkage> {
 
 /// Resolver instruction and end of each complete, symbol/GOT-backed import stub.
 fn scan_transfers(file: &object::File<'_>) -> Vec<(u64, u64)> {
-    let Some(section) = file.section_by_name(".MIPS.stubs") else { return Vec::new(); };
-    if !matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0) {
-        return Vec::new();
-    }
-    let Ok(bytes) = section.data() else { return Vec::new(); };
+    let section_view = match file.section_by_name(".MIPS.stubs") {
+        Some(section) => {
+            if !matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0) {
+                return Vec::new();
+            }
+            let Ok(bytes) = section.data() else { return Vec::new(); };
+            Some((section.address(), bytes))
+        }
+        None if file.sections().next().is_none() => None,
+        None => return Vec::new(),
+    };
     let identities = super::elf_plt::mips_stub_identities(file);
     let mut claimed = std::collections::HashSet::new();
     let ambiguous: std::collections::HashSet<_> = identities.iter()
@@ -71,8 +77,14 @@ fn scan_transfers(file: &object::File<'_>) -> Vec<(u64, u64)> {
     identities.into_iter().filter_map(|(entry, index)| {
         if ambiguous.contains(&entry) { return None; }
         if entry & 3 != 0 { return None; }
-        let offset = usize::try_from(entry.checked_sub(section.address())?).ok()?;
-        if !is_resolver_stub(bytes.get(offset..)?, file.is_little_endian(), index) {
+        let stub_bytes = match section_view {
+            Some((sec_addr, bytes)) => {
+                let offset = usize::try_from(entry.checked_sub(sec_addr)?).ok()?;
+                bytes.get(offset..)?
+            }
+            None => super::elf_dynseg::exec_load_tail_at(file, entry)?,
+        };
+        if !is_resolver_stub(stub_bytes, file.is_little_endian(), index) {
             return None;
         }
         Some((entry.checked_add(RESOLVER_CALL)?, entry.checked_add(STUB_BYTES)?))

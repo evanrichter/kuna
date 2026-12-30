@@ -331,5 +331,201 @@ fn visit_reloc_table(img: &Image, base: u64, size: u64, rela: bool, visit: &mut 
 mod bindings;
 pub(crate) use bindings::{bindings, Bindings};
 
+/// One dynamic symbol read directly from `PT_DYNAMIC` (`DT_SYMTAB` + `DT_STRTAB`).
+pub(crate) struct PtDynSym<'a> {
+    pub index: usize,
+    pub addr: u64,
+    pub st_info: u8,
+    pub st_shndx: u16,
+    pub name: &'a [u8],
+}
+
+impl PtDynSym<'_> {
+    pub(crate) fn st_type(&self) -> u8 {
+        self.st_info & 0xf
+    }
+
+    pub(crate) fn is_undefined(&self) -> bool {
+        self.st_shndx == object::elf::SHN_UNDEF
+    }
+}
+
+/// Tail of the file-backed `PT_LOAD` segment containing `vma`.
+pub(crate) fn load_tail_at<'a>(file: &object::File<'a>, vma: u64) -> Option<&'a [u8]> {
+    match file {
+        object::File::Elf32(elf) => elf_load_tail_at(elf, vma, false),
+        object::File::Elf64(elf) => elf_load_tail_at(elf, vma, false),
+        _ => None,
+    }
+}
+
+/// Tail of the file-backed `PF_X` `PT_LOAD` segment containing `vma`.
+pub(crate) fn exec_load_tail_at<'a>(file: &object::File<'a>, vma: u64) -> Option<&'a [u8]> {
+    match file {
+        object::File::Elf32(elf) => elf_load_tail_at(elf, vma, true),
+        object::File::Elf64(elf) => elf_load_tail_at(elf, vma, true),
+        _ => None,
+    }
+}
+
+fn elf_load_tail_at<'a, Elf: object::read::elf::FileHeader>(
+    elf: &object::read::elf::ElfFile<'a, Elf, &'a [u8]>,
+    vma: u64,
+    exec_only: bool,
+) -> Option<&'a [u8]> {
+    use object::read::elf::ProgramHeader;
+    let endian = elf.endian();
+    for ph in elf.elf_program_headers() {
+        if ph.p_type(endian) != object::elf::PT_LOAD {
+            continue;
+        }
+        if exec_only && ph.p_flags(endian) & object::elf::PF_X == 0 {
+            continue;
+        }
+        let start: u64 = ph.p_vaddr(endian).into();
+        let Ok(data) = ph.data(endian, elf.data()) else {
+            continue;
+        };
+        let Some(off) = vma.checked_sub(start) else {
+            continue;
+        };
+        let Ok(off) = usize::try_from(off) else {
+            continue;
+        };
+        if off < data.len() {
+            return Some(&data[off..]);
+        }
+    }
+    None
+}
+
+/// Dynamic symbols read directly from `PT_DYNAMIC` (`DT_SYMTAB`, `DT_STRTAB`,
+/// bounded by `DT_MIPS_SYMTABNO`, `DT_HASH`, or `DT_GNU_HASH`).
+pub(crate) fn dynamic_symbols<'a>(file: &object::File<'a>) -> Vec<PtDynSym<'a>> {
+    match file {
+        object::File::Elf32(elf) => elf_dynamic_symbols(elf),
+        object::File::Elf64(elf) => elf_dynamic_symbols(elf),
+        _ => Vec::new(),
+    }
+}
+
+fn elf_dynamic_symbols<'a, Elf: object::read::elf::FileHeader<Endian = object::Endianness>>(
+    elf: &object::read::elf::ElfFile<'a, Elf, &'a [u8]>,
+) -> Vec<PtDynSym<'a>> {
+    use object::elf;
+    use object::read::elf::{Dyn, GnuHashTable, HashTable, ProgramHeader, Sym};
+    use object::ReadRef;
+
+    const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
+
+    let endian = elf.endian();
+    let Some(entries) = elf
+        .elf_program_headers()
+        .iter()
+        .find_map(|ph| ph.dynamic(endian, elf.data()).ok().flatten())
+    else {
+        return Vec::new();
+    };
+    let mut symtab = None;
+    let mut strtab = None;
+    let mut strsz = None;
+    let mut syment = None;
+    let mut mips_symtabno = None;
+    let mut hash_vma = None;
+    let mut gnu_hash_vma = None;
+    for d in entries {
+        let tag = d.tag(endian) as u64;
+        if tag == DT_NULL {
+            break;
+        }
+        let val = d.val(endian);
+        match tag {
+            DT_SYMTAB => symtab = Some(val),
+            DT_STRTAB => strtab = Some(val),
+            t if t == elf::DT_STRSZ as u64 => strsz = Some(val),
+            DT_SYMENT => syment = Some(val),
+            DT_MIPS_SYMTABNO => mips_symtabno = Some(val),
+            t if t == elf::DT_HASH as u64 => hash_vma = Some(val),
+            t if t == elf::DT_GNU_HASH as u64 => gnu_hash_vma = Some(val),
+            _ => {}
+        }
+    }
+    let (Some(symtab), Some(strtab)) = (symtab, strtab) else {
+        return Vec::new();
+    };
+    let sym_size = std::mem::size_of::<Elf::Sym>();
+    if syment.is_some_and(|s| s != sym_size as u64) {
+        return Vec::new();
+    }
+    let Some(sym_tail) = elf_load_tail_at(elf, symtab, false) else {
+        return Vec::new();
+    };
+    let Some(str_tail) = elf_load_tail_at(elf, strtab, false) else {
+        return Vec::new();
+    };
+    let strings = match strsz.and_then(|n| usize::try_from(n).ok()) {
+        Some(n) if n <= str_tail.len() => &str_tail[..n],
+        _ => str_tail,
+    };
+    let count: u64 = mips_symtabno
+        .or_else(|| {
+            let bytes = elf_load_tail_at(elf, hash_vma?, false)?;
+            Some(u64::from(HashTable::<Elf>::parse(endian, bytes).ok()?.symbol_table_length()))
+        })
+        .or_else(|| {
+            let bytes = elf_load_tail_at(elf, gnu_hash_vma?, false)?;
+            let hash = GnuHashTable::<Elf>::parse(endian, bytes).ok()?;
+            let max_words = u32::try_from(bytes.len() / 4).ok()?;
+            hash.symbol_base().checked_add(max_words)?;
+            Some(u64::from(hash.symbol_table_length(endian)?))
+        })
+        .unwrap_or(0);
+    let max_count = sym_tail.len() / sym_size;
+    let count = usize::try_from(count).unwrap_or(max_count).min(max_count);
+    let Ok(syms) = sym_tail.read_slice_at::<Elf::Sym>(0, count) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(syms.len());
+    for (index, sym) in syms.iter().enumerate() {
+        let name_off = sym.st_name(endian) as usize;
+        let name = strings
+            .get(name_off..)
+            .and_then(bounded_name)
+            .unwrap_or(&[]);
+        out.push(PtDynSym {
+            index,
+            addr: sym.st_value(endian).into(),
+            st_info: sym.st_info(),
+            st_shndx: sym.st_shndx(endian),
+            name,
+        });
+    }
+    out
+}
+
+/// Sorted, deduplicated relocation slot VMAs from `PT_DYNAMIC` (`DT_JMPREL`,
+/// `DT_RELA`, `DT_REL`).
+pub(crate) fn dynamic_reloc_slots(file: &object::File<'_>) -> Vec<u64> {
+    let bytes = match file {
+        object::File::Elf32(elf) => elf.data(),
+        object::File::Elf64(elf) => elf.data(),
+        _ => return Vec::new(),
+    };
+    let Some(img) = Image::parse(bytes) else {
+        return Vec::new();
+    };
+    let Some(tags) = dynamic_tags(&img) else {
+        return Vec::new();
+    };
+    let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+    let mut slots = Vec::new();
+    visit_relocations(&img, &get, |_, r_offset, _, _| {
+        slots.push(r_offset);
+    });
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
 #[cfg(test)]
 mod tests;

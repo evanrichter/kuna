@@ -1158,18 +1158,38 @@ fn mips_external_got_entries(file: &object::File) -> Vec<MipsExtGot> {
     };
 
     // The dynamic symbols, by index (the positional GOT correspondence is by
-    // `.dynsym` index).
+    // `.dynsym` index). Fall back to `PT_DYNAMIC` when section headers are absent.
+    let ptr = if file.is_64() { 8usize } else { 4usize };
+    let le = file.is_little_endian();
+
     let mut dynsyms: Vec<(usize, object::read::Symbol)> = Vec::new();
     for s in file.dynamic_symbols() {
         dynsyms.push((s.index().0, s));
     }
     if dynsyms.is_empty() {
+        if file.sections().next().is_none() {
+            for sym in super::elf_dynseg::dynamic_symbols(file) {
+                if sym.index < gotsym as usize {
+                    continue;
+                }
+                if sym.st_type() != object::elf::STT_FUNC || !sym.is_undefined() || sym.name.is_empty() {
+                    continue;
+                }
+                let name = strip_version(sym.name);
+                let Some(slot_addr) = local_gotno
+                    .checked_add(sym.index as u64 - gotsym)
+                    .and_then(|index| index.checked_mul(ptr as u64))
+                    .and_then(|offset| got_base.checked_add(offset))
+                else {
+                    continue;
+                };
+                let stub_addr = read_word_at_vma(file, slot_addr, ptr, le).unwrap_or(0);
+                out.push(MipsExtGot { name, slot_addr, stub_addr, symbol_index: sym.index as u64 });
+            }
+        }
         return out;
     }
     let dynsym_count = dynsyms.iter().map(|(i, _)| *i).max().unwrap_or(0) + 1;
-
-    let ptr = if file.is_64() { 8usize } else { 4usize };
-    let le = file.is_little_endian();
 
     for &(idx, ref sym) in &dynsyms {
         if idx < gotsym as usize || idx >= dynsym_count {
@@ -1194,48 +1214,67 @@ fn mips_external_got_entries(file: &object::File) -> Vec<MipsExtGot> {
 }
 
 /// Read `(DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM, DT_PLTGOT)` from the `.dynamic`
-/// section, or `None` if any is absent.  Tags/vals are `Elf{32,64}_Dyn` pairs.
+/// section (or `PT_DYNAMIC` when section headers are absent), or `None` if any
+/// is absent.  Tags/vals are `Elf{32,64}_Dyn` pairs.
 fn read_mips_dynamic_tags(file: &object::File) -> Option<(u64, u64, u64)> {
     const DT_NULL: u64 = 0;
     const DT_PLTGOT: u64 = 3;
     const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
     const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
 
-    let data = file.section_by_name(".dynamic")?.data().ok()?;
-    let is64 = file.is_64();
-    let le = file.is_little_endian();
-    let entsz = if is64 { 16usize } else { 8usize };
-
     let mut local_gotno: Option<u64> = None;
     let mut gotsym: Option<u64> = None;
     let mut pltgot: Option<u64> = None;
 
-    let mut off = 0usize;
-    while off + entsz <= data.len() {
-        let (tag, val) = if is64 {
-            (read_u64_le(&data[off..], le), read_u64_le(&data[off + 8..], le))
-        } else {
-            (read_u32_le(&data[off..], le) as u64, read_u32_le(&data[off + 4..], le) as u64)
-        };
-        off += entsz;
-        if tag == DT_NULL {
-            break;
+    if let Some(sec) = file.section_by_name(".dynamic") {
+        let data = sec.data().ok()?;
+        let is64 = file.is_64();
+        let le = file.is_little_endian();
+        let entsz = if is64 { 16usize } else { 8usize };
+
+        let mut off = 0usize;
+        while off + entsz <= data.len() {
+            let (tag, val) = if is64 {
+                (read_u64_le(&data[off..], le), read_u64_le(&data[off + 8..], le))
+            } else {
+                (read_u32_le(&data[off..], le) as u64, read_u32_le(&data[off + 4..], le) as u64)
+            };
+            off += entsz;
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                DT_PLTGOT => pltgot = Some(val),
+                DT_MIPS_LOCAL_GOTNO => local_gotno = Some(val),
+                DT_MIPS_GOTSYM => gotsym = Some(val),
+                _ => {}
+            }
         }
-        match tag {
-            DT_PLTGOT => pltgot = Some(val),
-            DT_MIPS_LOCAL_GOTNO => local_gotno = Some(val),
-            DT_MIPS_GOTSYM => gotsym = Some(val),
-            _ => {}
+    } else if file.sections().next().is_none() {
+        for (tag, val) in super::kuna_dynrelocs::dynamic_entries(file) {
+            let tag = tag as u64;
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                DT_PLTGOT => pltgot = Some(val),
+                DT_MIPS_LOCAL_GOTNO => local_gotno = Some(val),
+                DT_MIPS_GOTSYM => gotsym = Some(val),
+                _ => {}
+            }
         }
     }
     Some((local_gotno?, gotsym?, pltgot?))
 }
 
-/// Read a `ptr`-byte little/big-endian word from the section that contains `vma`
-/// (the static-image base-0 assumption: the GOT vma is the file vma).  `None` if
-/// no section covers it.
+/// Read a `ptr`-byte little/big-endian word from the section (or `PT_LOAD`
+/// segment when section headers are absent) that contains `vma` (the
+/// static-image base-0 assumption: the GOT vma is the file vma).  `None` if no
+/// section covers it.
 fn read_word_at_vma(file: &object::File, vma: u64, ptr: usize, le: bool) -> Option<u64> {
+    let mut has_sections = false;
     for sec in file.sections() {
+        has_sections = true;
         let addr = sec.address();
         let size = sec.size();
         if size == 0 || vma < addr || vma >= addr.wrapping_add(size) {
@@ -1250,6 +1289,17 @@ fn read_word_at_vma(file: &object::File, vma: u64, ptr: usize, le: bool) -> Opti
             read_u64_le(&data[o..], le)
         } else {
             read_u32_le(&data[o..], le) as u64
+        });
+    }
+    if !has_sections {
+        let data = super::elf_dynseg::load_tail_at(file, vma)?;
+        if data.len() < ptr {
+            return None;
+        }
+        return Some(if ptr == 8 {
+            read_u64_le(data, le)
+        } else {
+            read_u32_le(data, le) as u64
         });
     }
     None

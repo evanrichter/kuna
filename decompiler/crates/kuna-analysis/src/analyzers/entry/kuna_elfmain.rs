@@ -453,7 +453,9 @@ enum MainSymbol {
 fn scan_runtime_names(file: &object::File) -> (bool, MainSymbol) {
     let mut runtime = false;
     let mut main = MainSymbol::Absent;
+    let mut saw_any = false;
     for sym in file.symbols().chain(file.dynamic_symbols()) {
+        saw_any = true;
         let Ok(name) = sym.name_bytes() else { continue };
         if name == MAIN.as_bytes() {
             let defined = !sym.is_undefined() && sym.kind() == object::SymbolKind::Text;
@@ -465,6 +467,21 @@ fn scan_runtime_names(file: &object::File) -> (bool, MainSymbol) {
             };
         } else if !runtime && crate::loader::elf_plt::strip_version(name) == LIBC_START_MAIN {
             runtime = true;
+        }
+    }
+    if !saw_any && file.sections().next().is_none() {
+        for sym in crate::loader::elf_dynseg::dynamic_symbols(file) {
+            if sym.name == MAIN.as_bytes() {
+                let defined = !sym.is_undefined() && sym.st_type() == object::elf::STT_FUNC;
+                let addr = super::thumb_masked(file, sym.addr);
+                main = match main {
+                    MainSymbol::Absent if defined && addr != 0 => MainSymbol::At(addr),
+                    MainSymbol::At(seen) if defined && seen == addr => main,
+                    _ => MainSymbol::Ambiguous,
+                };
+            } else if !runtime && crate::loader::elf_plt::strip_version(sym.name) == LIBC_START_MAIN {
+                runtime = true;
+            }
         }
     }
     (runtime, main)

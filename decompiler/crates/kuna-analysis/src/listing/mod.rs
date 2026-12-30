@@ -70,6 +70,7 @@ pub(crate) mod kuna_ptrrange;
 mod kuna_gotcall;
 mod kuna_regcarry;
 mod kuna_mipspage;
+pub(crate) mod kuna_mipsgotcall;
 mod kuna_regoffset;
 mod kuna_ppclocalentry;
 mod kuna_pltstub;

@@ -1096,6 +1096,21 @@ pub fn run_listing_consumers_replaying_observed(
     // ends of, such as a C runtime's initializers, re-seed the walk.
     // See `listing/kuna_ptrrange.rs`.
     if walk_committed {
+        if let Some(got_calls) = crate::listing::kuna_mipsgotcall::MipsGotCalls::new(&file) {
+            for _ in 0..crate::listing::kuna_mipsgotcall::MAX_ROUNDS {
+                let found = got_calls.entries(&listing);
+                if found.is_empty() {
+                    break;
+                }
+                vouched.extend(found.iter().copied());
+                seeds.extend(found);
+                seeds.sort_unstable();
+                seeds.dedup();
+                listing = listing.resume(
+                    &file, arch, translate, &seeds, &funcsym_seeds, &seed_names, detail, plan,
+                );
+            }
+        }
         if let Some(ranges) = crate::listing::kuna_ptrrange::PointerRanges::new(&file) {
             for _ in 0..crate::listing::kuna_ptrrange::MAX_ROUNDS {
                 let found = ranges.entries(&listing);
@@ -1405,6 +1420,35 @@ pub fn run_listing_consumers_replaying_observed(
                 translate,
                 std::rc::Rc::clone(code_space),
             );
+            if !fast_pointer_seeds.is_empty()
+                && file.architecture() == object::Architecture::Mips
+            {
+                let before = seeds.len();
+                vouched.extend(fast_pointer_seeds.iter().copied());
+                seeds.extend(fast_pointer_seeds.iter().copied());
+                seeds.sort_unstable();
+                seeds.dedup();
+                if seeds.len() != before {
+                    listing = listing.resume(
+                        &file, arch, translate, &seeds, &funcsym_seeds, &seed_names, detail, plan,
+                    );
+                    if let Some(got_calls) = crate::listing::kuna_mipsgotcall::MipsGotCalls::new(&file) {
+                        for _ in 0..crate::listing::kuna_mipsgotcall::MAX_ROUNDS {
+                            let found = got_calls.entries(&listing);
+                            if found.is_empty() {
+                                break;
+                            }
+                            vouched.extend(found.iter().copied());
+                            seeds.extend(found);
+                            seeds.sort_unstable();
+                            seeds.dedup();
+                            listing = listing.resume(
+                                &file, arch, translate, &seeds, &funcsym_seeds, &seed_names, detail, plan,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

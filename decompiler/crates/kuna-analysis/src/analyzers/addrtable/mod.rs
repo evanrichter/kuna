@@ -74,7 +74,7 @@
 //!   clamped floor (`MIN_RUN_FLOOR`); the spirit (a longer run is more credible)
 //!   is preserved by the configurable `min_run` knob.
 
-use object::read::{Object, ObjectSection};
+use object::read::{Object, ObjectSection, ObjectSegment};
 use object::SectionKind;
 
 use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, Phase, SymFact, SymKind};
@@ -136,7 +136,8 @@ fn is_executable_section<'a>(sec: &impl object::read::ObjectSection<'a>) -> bool
 
 /// Collect the `[address, address+size)` ranges of every executable section — the
 /// set a table element must point into. Mirrors the "target must be in code
-/// memory" check of `AddressTable.getEntry`.
+/// memory" check of `AddressTable.getEntry`. Falls back to executable `PT_LOAD`
+/// segments when an ELF carries no section headers.
 fn exec_ranges(file: &object::File) -> Vec<ExecRange> {
     let mut out = Vec::new();
     for sec in file.sections() {
@@ -149,6 +150,12 @@ fn exec_ranges(file: &object::File) -> Vec<ExecRange> {
             continue;
         }
         out.push((a, a.saturating_add(sz)));
+    }
+    if out.is_empty() && file.sections().next().is_none() {
+        out = crate::entry::executable_segments(file)
+            .into_iter()
+            .map(|(lo, hi, _)| (lo, hi))
+            .collect();
     }
     out
 }
@@ -177,6 +184,9 @@ pub(crate) fn relocated_slots(file: &object::File) -> Vec<u64> {
         for (off, _reloc) in relocs {
             slots.push(off);
         }
+    }
+    if slots.is_empty() && file.sections().next().is_none() {
+        return crate::loader::elf_dynseg::dynamic_reloc_slots(file);
     }
     slots.sort_unstable();
     slots.dedup();
@@ -263,54 +273,62 @@ fn is_printable_string_byte(b: u8) -> bool {
 /// carry no relocation), and only the heuristic checks (in-exec, min-addr,
 /// string-guard, min-run) apply — the over-acceptance-prone path that is exactly
 /// why this pass ships disabled. See the module docs.
-fn scan_section(
-    sec_vma: u64,
-    data: &[u8],
+struct ScanConfig<'a> {
     ptr_size: usize,
     little: bool,
     min_addr: u64,
     min_run: usize,
-    exec: &[ExecRange],
-    relocs: &[u64],
+    exec: &'a [ExecRange],
+    relocs: &'a [u64],
     use_reloc_guard: bool,
+}
+
+fn scan_section(
+    sec_vma: u64,
+    data: &[u8],
+    cfg: &ScanConfig<'_>,
+    skip_slot: &dyn Fn(u64) -> bool,
 ) -> Vec<AddrTable> {
     let mut tables = Vec::new();
-    let in_exec = |a: u64| exec.iter().any(|&(s, e)| a >= s && a < e);
-    let is_reloc_slot = |slot_vma: u64| relocs.binary_search(&slot_vma).is_ok();
+    let in_exec = |a: u64| cfg.exec.iter().any(|&(s, e)| a >= s && a < e);
+    let is_reloc_slot = |slot_vma: u64| cfg.relocs.binary_search(&slot_vma).is_ok();
 
     let n = data.len();
     let mut off = 0usize;
-    while off + ptr_size <= n {
+    while off + cfg.ptr_size <= n {
         // The table slot's own virtual address (for the relocation guard).
         let slot_vma = sec_vma + off as u64;
         let mut elements: Vec<u64> = Vec::new();
         let mut cur = off;
-        while cur + ptr_size <= n {
+        while cur + cfg.ptr_size <= n {
             let slot_vma_cur = sec_vma + cur as u64;
-            let Some(v) = read_ptr(data, cur, ptr_size, little) else { break };
+            if skip_slot(slot_vma_cur) {
+                break;
+            }
+            let Some(v) = read_ptr(data, cur, cfg.ptr_size, cfg.little) else { break };
             // getEntry rejects: 0, small ints (< minAddressOffset / MINIMUM_SAFE_ADDRESS),
             // and targets not inside executable memory.
-            if v == 0 || v < min_addr || v < MINIMUM_SAFE_ADDRESS || !in_exec(v) {
+            if v == 0 || v < cfg.min_addr || v < MINIMUM_SAFE_ADDRESS || !in_exec(v) {
                 break;
             }
             // Relocation guard (isValidRelocationAddress): on a relocatable image
             // a real pointer slot must be relocated.
-            if use_reloc_guard && !is_reloc_slot(slot_vma_cur) {
+            if cfg.use_reloc_guard && !is_reloc_slot(slot_vma_cur) {
                 break;
             }
             // String guard: a printable, would-be-string region is not a table.
-            if looks_like_string(data, cur, ptr_size) {
+            if looks_like_string(data, cur, cfg.ptr_size) {
                 break;
             }
             elements.push(v);
-            cur += ptr_size;
+            cur += cfg.ptr_size;
         }
-        if elements.len() >= min_run {
+        if elements.len() >= cfg.min_run {
             tables.push(AddrTable { addr: slot_vma, len: elements.len(), elements });
             // Advance past the accepted table (non-overlapping, like getEntry).
             off = cur;
         } else {
-            off += ptr_size;
+            off += cfg.ptr_size;
         }
     }
     tables
@@ -324,6 +342,29 @@ fn scan_section(
 /// table). `ptr_size` is 8 (ELFCLASS64) or 4 (ELFCLASS32); endianness from the
 /// object.
 pub fn scan_address_tables(file: &object::File, min_run: usize, ptr_size: usize) -> Vec<AddrTable> {
+    scan_address_tables_impl(file, min_run, ptr_size, false, &|_| false)
+}
+
+/// Like [`scan_address_tables`], but on a section-header-less ELF also scans
+/// undecoded regions of executable `PT_LOAD` segments (such as `.rodata`
+/// merged into a single `R E` segment), skipping any slot where `skip_slot`
+/// returns `true`.
+pub(crate) fn scan_address_tables_with_skip(
+    file: &object::File,
+    min_run: usize,
+    ptr_size: usize,
+    skip_slot: impl Fn(u64) -> bool,
+) -> Vec<AddrTable> {
+    scan_address_tables_impl(file, min_run, ptr_size, true, &skip_slot)
+}
+
+fn scan_address_tables_impl(
+    file: &object::File,
+    min_run: usize,
+    ptr_size: usize,
+    include_exec_segments_when_sectionless: bool,
+    skip_slot: &dyn Fn(u64) -> bool,
+) -> Vec<AddrTable> {
     let min_run = min_run.max(MIN_RUN_FLOOR);
     let little = file.is_little_endian();
     let min_addr = DEFAULT_MIN_POINTER_ADDR;
@@ -343,8 +384,20 @@ pub fn scan_address_tables(file: &object::File, min_run: usize, ptr_size: usize)
         matches!(file.kind(), object::ObjectKind::Relocatable | object::ObjectKind::Dynamic)
             && !relocs.is_empty();
 
+    let cfg = ScanConfig {
+        ptr_size,
+        little,
+        min_addr,
+        min_run,
+        exec: &exec,
+        relocs: &relocs,
+        use_reloc_guard,
+    };
+
     let mut out = Vec::new();
+    let mut has_sections = false;
     for sec in file.sections() {
+        has_sections = true;
         if !is_searchable_section(&sec) {
             continue;
         }
@@ -352,19 +405,74 @@ pub fn scan_address_tables(file: &object::File, min_run: usize, ptr_size: usize)
             Ok(d) if !d.is_empty() => d,
             _ => continue,
         };
-        out.extend(scan_section(
-            sec.address(),
-            data,
-            ptr_size,
-            little,
-            min_addr,
-            min_run,
-            &exec,
-            &relocs,
-            use_reloc_guard,
-        ));
+        out.extend(scan_section(sec.address(), data, &cfg, &|_| false));
+    }
+    if !has_sections {
+        const PF_X: u32 = 0x1;
+        let header_skip = elf_header_table_end(file);
+        for seg in file.segments() {
+            let object::SegmentFlags::Elf { p_flags } = seg.flags() else {
+                continue;
+            };
+            let is_exec = p_flags & PF_X != 0;
+            if is_exec && !include_exec_segments_when_sectionless {
+                continue;
+            }
+            let data = match seg.data() {
+                Ok(d) if !d.is_empty() => d,
+                _ => continue,
+            };
+            let trim = if seg.file_range().0 == 0 {
+                header_skip.min(data.len())
+            } else {
+                0
+            };
+            let trim = (trim + ptr_size - 1) & !(ptr_size - 1);
+            if trim >= data.len() {
+                continue;
+            }
+            let skip: &dyn Fn(u64) -> bool = if is_exec { skip_slot } else { &|_| false };
+            out.extend(scan_section(
+                seg.address().saturating_add(trim as u64),
+                &data[trim..],
+                &cfg,
+                skip,
+            ));
+        }
     }
     out
+}
+
+/// Byte offset immediately after the ELF header and program-header table, so a
+/// section-less `PT_LOAD` starting at file offset 0 does not mistake `p_vaddr`
+/// and `p_paddr` pairs in `Elf{32,64}_Phdr` for an address table.
+fn elf_header_table_end(file: &object::File) -> usize {
+    use object::read::elf::FileHeader;
+    match file {
+        object::File::Elf32(elf) => {
+            let endian = elf.endian();
+            let hdr = elf.elf_header();
+            let eh = usize::from(hdr.e_ehsize(endian));
+            let ph_end = (hdr.e_phoff(endian) as usize).saturating_add(
+                usize::from(hdr.e_phnum(endian))
+                    .saturating_mul(usize::from(hdr.e_phentsize(endian))),
+            );
+            eh.max(ph_end)
+        }
+        object::File::Elf64(elf) => {
+            let endian = elf.endian();
+            let hdr = elf.elf_header();
+            let eh = usize::from(hdr.e_ehsize(endian));
+            let ph_end = usize::try_from(hdr.e_phoff(endian))
+                .unwrap_or(0)
+                .saturating_add(
+                    usize::from(hdr.e_phnum(endian))
+                        .saturating_mul(usize::from(hdr.e_phentsize(endian))),
+                );
+            eh.max(ph_end)
+        }
+        _ => 0,
+    }
 }
 
 /// Choose the pointer width for `file`: 8 for ELFCLASS64, else 4. Faithful to
@@ -588,5 +696,57 @@ mod tests {
         assert!(looks_like_string(s, 0, 8));
         // a slot full of zero bytes is not printable text
         assert!(!looks_like_string(&[0u8; 8], 0, 8));
+    }
+
+    #[test]
+    fn sectionless_elf_scans_undecoded_pt_load_table() {
+        const BASE: u32 = 0x0040_0000;
+        let mut buf = vec![0u8; 0x1000];
+        let put16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+        let put32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1;
+        buf[5] = 2; // big endian
+        buf[6] = 1;
+        put16(&mut buf, 16, 2); // ET_EXEC
+        put16(&mut buf, 18, 8); // EM_MIPS
+        put32(&mut buf, 20, 1);
+        put32(&mut buf, 24, BASE + 0x200);
+        put32(&mut buf, 28, 52);
+        put16(&mut buf, 40, 52);
+        put16(&mut buf, 42, 32);
+        put16(&mut buf, 44, 1);
+
+        // Single PT_LOAD R E [0x400000..0x401000) holding both .text and .rodata
+        put32(&mut buf, 52, 1);
+        put32(&mut buf, 56, 0);
+        put32(&mut buf, 60, BASE);
+        put32(&mut buf, 64, BASE);
+        put32(&mut buf, 68, 0x1000);
+        put32(&mut buf, 72, 0x1000);
+        put32(&mut buf, 76, 5); // PF_R | PF_X
+        put32(&mut buf, 80, 0x1000);
+
+        // Decoded code region [0x400200..0x400300) happens to hold two pointers (skipped)
+        put32(&mut buf, 0x200, BASE + 0x300);
+        put32(&mut buf, 0x204, BASE + 0x320);
+
+        // Undecoded .rodata table at 0x400800 holding 3 function pointers
+        put32(&mut buf, 0x800, BASE + 0x300);
+        put32(&mut buf, 0x804, BASE + 0x320);
+        put32(&mut buf, 0x808, BASE + 0x340);
+
+        let file = object::File::parse(buf.as_slice()).expect("parse sectionless MIPS ELF");
+        assert_eq!(file.sections().count(), 0);
+        let tables = scan_address_tables_with_skip(&file, 2, 4, |slot| {
+            (u64::from(BASE + 0x200)..u64::from(BASE + 0x300)).contains(&slot)
+        });
+        assert_eq!(tables.len(), 1, "expected only the undecoded .rodata table: {tables:?}");
+        assert_eq!(tables[0].addr, u64::from(BASE + 0x800));
+        assert_eq!(
+            tables[0].elements,
+            vec![u64::from(BASE + 0x300), u64::from(BASE + 0x320), u64::from(BASE + 0x340)]
+        );
     }
 }

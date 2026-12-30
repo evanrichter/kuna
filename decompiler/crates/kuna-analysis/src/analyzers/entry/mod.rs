@@ -552,12 +552,26 @@ fn existing_function_addrs_for_file(file: &object::File) -> Vec<u64> {
 /// The code address of every defined function symbol ([`symbol_code`]).
 fn function_symbol_code(file: &object::File) -> Vec<u64> {
     let descriptors = crate::loader::elfv1::Descriptors::read(file);
-    file.symbols()
+    let mut out: Vec<u64> = file
+        .symbols()
         .chain(file.dynamic_symbols())
         .filter(|sym| sym.kind() == SymbolKind::Text)
         .map(|sym| symbol_code(file, &descriptors, sym.address()))
         .filter(|&addr| addr != 0)
-        .collect()
+        .collect();
+    if out.is_empty() && file.sections().next().is_none() {
+        out = crate::loader::elf_dynseg::dynamic_symbols(file)
+            .into_iter()
+            .filter(|sym| {
+                sym.st_type() == object::elf::STT_FUNC
+                    && (1..object::elf::SHN_LORESERVE).contains(&sym.st_shndx)
+                    && sym.addr != 0
+            })
+            .map(|sym| symbol_code(file, &descriptors, sym.addr))
+            .filter(|&addr| addr != 0)
+            .collect();
+    }
+    out
 }
 
 /// The code a function symbol's value names: on PowerPC64 ELFv1 the code word of the
@@ -628,6 +642,11 @@ fn collect_entries_with_pe_mode(file: &object::File, bytes: &[u8], pe_arm: bool)
             // Oracle 4: _start -> main via the libc-start idiom (arch-dispatched).
             if let Some(main) = libc_start_main_target(file, entry) {
                 cand.push(main);
+            }
+            if file.architecture() == object::Architecture::Mips {
+                if let Some(start_c) = mips_startup_targets(file, entry).and_then(|s| s.start_c) {
+                    cand.push(start_c);
+                }
             }
             // Oracle 6 (ARM Cortex-M): the reset + exception/IRQ handler pointers
             // from an empirically-detected Cortex-M vector table. A stripped
@@ -1018,15 +1037,8 @@ pub(crate) fn dynamic_function_pointers(file: &object::File) -> Vec<u64> {
 fn dynamic_pointers_named(file: &object::File) -> Vec<(u64, Option<String>)> {
     let mut out: Vec<(u64, Option<String>)> = Vec::new();
 
-    let Some(dynsec) = file.section_by_name(".dynamic") else {
-        return out;
-    };
-    let Ok(data) = dynsec.data() else {
-        return out;
-    };
     let is64 = file.is_64();
     let le = file.is_little_endian();
-    let entsz = if is64 { 16usize } else { 8usize };
 
     // Collect tag→val first (we need the *SZ partners for the array tags).
     let mut init_array: Option<u64> = None;
@@ -1034,30 +1046,54 @@ fn dynamic_pointers_named(file: &object::File) -> Vec<(u64, Option<String>)> {
     let mut fini_array: Option<u64> = None;
     let mut fini_array_sz: u64 = 0;
 
-    let mut off = 0usize;
-    while off + entsz <= data.len() {
-        let (tag, val) = if is64 {
-            (read_u64(&data[off..], le), read_u64(&data[off + 8..], le))
-        } else {
-            (read_u32(&data[off..], le) as u64, read_u32(&data[off + 4..], le) as u64)
+    if let Some(dynsec) = file.section_by_name(".dynamic") {
+        let Ok(data) = dynsec.data() else {
+            return out;
         };
-        off += entsz;
-        if tag == DT_NULL {
-            break;
+        let entsz = if is64 { 16usize } else { 8usize };
+        let mut off = 0usize;
+        while off + entsz <= data.len() {
+            let (tag, val) = if is64 {
+                (read_u64(&data[off..], le), read_u64(&data[off + 8..], le))
+            } else {
+                (read_u32(&data[off..], le) as u64, read_u32(&data[off + 4..], le) as u64)
+            };
+            off += entsz;
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                // Single DT_INIT/DT_FINI: Ghidra names these `_DT_INIT`/`_DT_FINI`
+                // (createDynamicEntryPoints's `"_" + dynamicEntryType.name`). The VMA
+                // is pushed unconditionally (byte-identical to the prior `out.push(val)`);
+                // the name rides as the overlay.
+                DT_INIT => out.push((val, Some("_DT_INIT".to_string()))),
+                DT_FINI => out.push((val, Some("_DT_FINI".to_string()))),
+                DT_INIT_ARRAY => init_array = Some(val),
+                DT_INIT_ARRAYSZ => init_array_sz = val,
+                DT_FINI_ARRAY => fini_array = Some(val),
+                DT_FINI_ARRAYSZ => fini_array_sz = val,
+                _ => {}
+            }
         }
-        match tag {
-            // Single DT_INIT/DT_FINI: Ghidra names these `_DT_INIT`/`_DT_FINI`
-            // (createDynamicEntryPoints's `"_" + dynamicEntryType.name`). The VMA
-            // is pushed unconditionally (byte-identical to the prior `out.push(val)`);
-            // the name rides as the overlay.
-            DT_INIT => out.push((val, Some("_DT_INIT".to_string()))),
-            DT_FINI => out.push((val, Some("_DT_FINI".to_string()))),
-            DT_INIT_ARRAY => init_array = Some(val),
-            DT_INIT_ARRAYSZ => init_array_sz = val,
-            DT_FINI_ARRAY => fini_array = Some(val),
-            DT_FINI_ARRAYSZ => fini_array_sz = val,
-            _ => {}
+    } else if file.sections().next().is_none() {
+        for (tag, val) in crate::loader::kuna_dynrelocs::dynamic_entries(file) {
+            let tag = tag as u64;
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                DT_INIT => out.push((val, Some("_DT_INIT".to_string()))),
+                DT_FINI => out.push((val, Some("_DT_FINI".to_string()))),
+                DT_INIT_ARRAY => init_array = Some(val),
+                DT_INIT_ARRAYSZ => init_array_sz = val,
+                DT_FINI_ARRAY => fini_array = Some(val),
+                DT_FINI_ARRAYSZ => fini_array_sz = val,
+                _ => {}
+            }
         }
+    } else {
+        return out;
     }
 
     let ptr = if is64 { 8usize } else { 4usize };
@@ -1121,10 +1157,13 @@ fn read_pointer_table(
     out
 }
 
-/// `(section_vma, section_data)` for the section whose `[address, address+size)`
-/// contains `vma`. Used to resolve an array vma to its bytes.
+/// `(section_vma, section_data)` for the section (or `PT_LOAD` segment when
+/// section headers are absent) whose `[address, address+size)` contains `vma`.
+/// Used to resolve an array or startup vma to its bytes.
 fn section_bytes_containing(file: &object::File, vma: u64) -> Option<(u64, Vec<u8>)> {
+    let mut has_sections = false;
     for sec in file.sections() {
+        has_sections = true;
         let addr = sec.address();
         let size = sec.size();
         if size == 0 {
@@ -1132,6 +1171,20 @@ fn section_bytes_containing(file: &object::File, vma: u64) -> Option<(u64, Vec<u
         }
         if vma >= addr && vma < addr.saturating_add(size) {
             if let Ok(d) = sec.data() {
+                return Some((addr, d.to_vec()));
+            }
+        }
+    }
+    if !has_sections {
+        for seg in file.segments() {
+            let addr = seg.address();
+            let Ok(d) = seg.data() else {
+                continue;
+            };
+            if d.is_empty() {
+                continue;
+            }
+            if vma >= addr && vma < addr.saturating_add(d.len() as u64) {
                 return Some((addr, d.to_vec()));
             }
         }
@@ -1165,6 +1218,9 @@ fn section_bytes_containing(file: &object::File, vma: u64) -> Option<(u64, Vec<u
 ///   (`ldr r0,[GOT_base, #off]`); the GOT slot is `.got + off`, again carrying an
 ///   `R_ARM_RELATIVE` whose in-place target is `main` (with the Thumb LSB set,
 ///   masked off) — [`arm_main_target`].
+/// - **MIPS32** (`main` in `$a0`): evaluates `_start` (and musl's `_start_c`
+///   callee via `.gpword` + `jalr $t9`) through `$gp`/GOT or immediate loads
+///   into `$a0` — [`mips_startup_targets`].
 ///
 /// All non-x86 paths cross-check the decoded slot against the RELATIVE-target map
 /// and validate the resolved VMA is inside an executable section *before*
@@ -1179,8 +1235,275 @@ fn libc_start_main_target(file: &object::File, entry: u64) -> Option<u64> {
         A::Aarch64 | A::Aarch64_Ilp32 => aarch64_main_target(file, entry),
         A::Arm => arm_main_target(file, entry),
         A::Riscv64 | A::Riscv32 => riscv_main_target(file, entry),
+        A::Mips => mips_startup_targets(file, entry).map(|s| s.main),
         _ => None,
     }
+}
+
+/// Targets recovered from a MIPS32 C-runtime startup sequence.
+struct MipsStartup {
+    main: u64,
+    start_c: Option<u64>,
+}
+
+/// Read a 32-bit word from the section (or `PT_LOAD` segment when section
+/// headers are absent) containing `vma`.
+fn read_elf_u32(file: &object::File, vma: u64) -> Option<u32> {
+    let le = file.is_little_endian();
+    let mut has_sections = false;
+    for sec in file.sections() {
+        has_sections = true;
+        let addr = sec.address();
+        let size = sec.size();
+        if size == 0 || vma < addr || vma >= addr.saturating_add(size) {
+            continue;
+        }
+        let data = sec.data().ok()?;
+        let off = usize::try_from(vma - addr).ok()?;
+        let bytes = data.get(off..off.checked_add(4)?)?;
+        return Some(read_u32(bytes, le));
+    }
+    if !has_sections {
+        let tail = crate::loader::elf_dynseg::load_tail_at(file, vma)?;
+        let bytes = tail.get(..4)?;
+        return Some(read_u32(bytes, le));
+    }
+    None
+}
+
+fn has_libc_start_main_symbol(file: &object::File) -> bool {
+    const NAME: &[u8] = b"__libc_start_main";
+    let mut saw_any = false;
+    for sym in file.symbols().chain(file.dynamic_symbols()) {
+        saw_any = true;
+        if let Ok(name) = sym.name_bytes() {
+            if crate::loader::elf_plt::strip_version(name) == NAME {
+                return true;
+            }
+        }
+    }
+    if !saw_any && file.sections().next().is_none() {
+        for sym in crate::loader::elf_dynseg::dynamic_symbols(file) {
+            if crate::loader::elf_plt::strip_version(sym.name) == NAME {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Execute one non-branch MIPS32 ALU or word-load instruction over `regs`.
+fn exec_mips_alu_or_load(file: &object::File, word: u32, regs: &mut [Option<u32>; 32]) {
+    let op = word >> 26;
+    let rs = ((word >> 21) & 31) as usize;
+    let rt = ((word >> 16) & 31) as usize;
+    let rd = ((word >> 11) & 31) as usize;
+    let imm = word as u16;
+    let simm = imm as i16 as i32 as u32;
+    match op {
+        0x00 => match word & 0x3f {
+            // sll (includes nop when rd == 0)
+            0x00 => regs[rd] = regs[rt].map(|v| v << ((word >> 6) & 31)),
+            // add / addu
+            0x20 | 0x21 => regs[rd] = regs[rs].zip(regs[rt]).map(|(a, b)| a.wrapping_add(b)),
+            // sub / subu
+            0x22 | 0x23 => regs[rd] = regs[rs].zip(regs[rt]).map(|(a, b)| a.wrapping_sub(b)),
+            // and
+            0x24 => regs[rd] = regs[rs].zip(regs[rt]).map(|(a, b)| a & b),
+            // or (includes move $rd, $rs)
+            0x25 => regs[rd] = regs[rs].zip(regs[rt]).map(|(a, b)| a | b),
+            // xor
+            0x26 => regs[rd] = regs[rs].zip(regs[rt]).map(|(a, b)| a ^ b),
+            // jr / jalr / syscall / break / sync / mult / div / mthi / mtlo
+            0x08 | 0x09 | 0x0c | 0x0d | 0x0f | 0x11 | 0x13 | 0x18..=0x1f | 0x30..=0x36 => {}
+            _ => regs[rd] = None,
+        },
+        // addi / addiu
+        0x08 | 0x09 => regs[rt] = regs[rs].map(|v| v.wrapping_add(simm)),
+        // andi
+        0x0c => regs[rt] = regs[rs].map(|v| v & u32::from(imm)),
+        // ori
+        0x0d => regs[rt] = regs[rs].map(|v| v | u32::from(imm)),
+        // xori
+        0x0e => regs[rt] = regs[rs].map(|v| v ^ u32::from(imm)),
+        // lui
+        0x0f => regs[rt] = Some(u32::from(imm) << 16),
+        // lw
+        0x23 => {
+            regs[rt] = regs[rs]
+                .and_then(|base| read_elf_u32(file, u64::from(base.wrapping_add(simm))));
+        }
+        // Other loads or immediate-writes to rt
+        0x0a | 0x0b | 0x20..=0x22 | 0x24..=0x27 | 0x30 | 0x31 | 0x35 | 0x37 => {
+            regs[rt] = None;
+        }
+        // Stores and coprocessor ops without GPR destination
+        _ => {}
+    }
+    regs[0] = Some(0);
+}
+
+/// Recover `main` (and musl's `_start_c`) from a MIPS32 ELF `_start` sequence.
+///
+/// Handles both:
+/// - **musl** (`arch/mips/crt_arch.h` + `crt1.c`): `_start` executes `bal 1f`,
+///   reads `.gpword 2b` and `.gpword _start_c` via `0($ra)`/`4($ra)`, sets up
+///   `$gp` and `$t9 = _start_c`, and calls `jalr $t9`; `_start_c` then loads
+///   `main` into `$a0` and calls `__libc_start_main`.
+/// - **glibc** (`sysdeps/mips/start.S`): `_start` computes `$gp` (via `bal 1f`
+///   or `lui/addiu`), loads `main` into `$a0` (via GOT or `lui/addiu`), and
+///   calls `__libc_start_main`.
+///
+/// Requires either a `__libc_start_main` symbol (from `.symtab`/`.dynsym` or
+/// `PT_DYNAMIC`) or the distinctive musl `.gpword` `$gp` setup, so bare-metal
+/// MIPS images are untouched.
+fn mips_startup_targets(file: &object::File, entry: u64) -> Option<MipsStartup> {
+    if file.format() != object::BinaryFormat::Elf
+        || file.architecture() != object::Architecture::Mips
+        || file.is_64()
+        || entry == 0
+        || entry & 3 != 0
+    {
+        return None;
+    }
+    let execs = executable_sections(file);
+    if !in_executable_section(&execs, entry) {
+        return None;
+    }
+    let names_libc_start = has_libc_start_main_symbol(file);
+
+    const MAX_STEPS: usize = 64;
+    let mut regs: [Option<u32>; 32] = [None; 32];
+    regs[0] = Some(0);
+    let mut pc = entry;
+    let mut current_fn = entry;
+    let mut depth = 0usize;
+    let mut start_c: Option<u64> = None;
+    let mut saw_bal_skip = false;
+    let mut saw_lw_gp_ra = false;
+    let mut saw_musl_crt = false;
+
+    let mut steps = 0usize;
+    while steps < MAX_STEPS {
+        steps += 1;
+        let word = read_elf_u32(file, pc)?;
+        let op = word >> 26;
+        let rs = ((word >> 21) & 31) as usize;
+        let rt = ((word >> 16) & 31) as usize;
+        let funct = word & 0x3f;
+
+        enum Control {
+            Step,
+            SkipTo(u64),
+            BranchFallthrough,
+            Call(Option<u64>),
+            Stop,
+        }
+
+        let control = if op == 0x01 && rs == 0 && rt == 0x11 {
+            // bal target
+            let rel = ((word as u16 as i16 as i64) << 2) as u64;
+            let target = pc.wrapping_add(4).wrapping_add(rel) & 0xffff_ffff;
+            regs[31] = Some(pc.wrapping_add(8) as u32);
+            if target > pc && target <= pc.wrapping_add(0x40) {
+                saw_bal_skip = true;
+                Control::SkipTo(target)
+            } else {
+                Control::Call(Some(target))
+            }
+        } else if op == 0x03 || op == 0x02 {
+            // jal / j target
+            let target =
+                (pc.wrapping_add(4) & 0xf000_0000) | (u64::from(word & 0x03ff_ffff) << 2);
+            Control::Call(Some(target))
+        } else if op == 0x04 && rs == 0 && rt == 0 {
+            // b target (unconditional branch / tail call)
+            let rel = ((word as u16 as i16 as i64) << 2) as u64;
+            let target = pc.wrapping_add(4).wrapping_add(rel) & 0xffff_ffff;
+            if regs[4].is_none() && target > pc && target <= pc.wrapping_add(0x40) {
+                Control::SkipTo(target)
+            } else {
+                Control::Call(Some(target))
+            }
+        } else if op == 0x00 && (funct == 0x08 || funct == 0x09) {
+            // jr / jalr $rs
+            if funct == 0x08 && rs == 31 {
+                Control::Stop
+            } else {
+                Control::Call(regs[rs].map(u64::from))
+            }
+        } else if matches!(op, 0x01 | 0x04..=0x07 | 0x14..=0x17) {
+            Control::BranchFallthrough
+        } else {
+            Control::Step
+        };
+
+        match control {
+            Control::Step => {
+                if saw_bal_skip && word == 0x8ffc_0000 {
+                    // lw $gp, 0($ra)
+                    saw_lw_gp_ra = true;
+                } else if saw_lw_gp_ra && word == 0x03fc_e023 {
+                    // subu $gp, $ra, $gp
+                    saw_musl_crt = true;
+                }
+                exec_mips_alu_or_load(file, word, &mut regs);
+                pc = pc.wrapping_add(4);
+            }
+            Control::SkipTo(target) => {
+                if let Some(slot) = read_elf_u32(file, pc.wrapping_add(4)) {
+                    exec_mips_alu_or_load(file, slot, &mut regs);
+                }
+                pc = target;
+            }
+            Control::BranchFallthrough => {
+                if let Some(slot) = read_elf_u32(file, pc.wrapping_add(4)) {
+                    exec_mips_alu_or_load(file, slot, &mut regs);
+                }
+                pc = pc.wrapping_add(8);
+            }
+            Control::Call(callee) => {
+                if let Some(slot) = read_elf_u32(file, pc.wrapping_add(4)) {
+                    exec_mips_alu_or_load(file, slot, &mut regs);
+                }
+                if let Some(a0) = regs[4].map(u64::from) {
+                    if a0 != 0
+                        && a0 & 3 == 0
+                        && a0 != entry
+                        && a0 != current_fn
+                        && in_executable_section(&execs, a0)
+                        && (names_libc_start || saw_musl_crt)
+                    {
+                        return Some(MipsStartup { main: a0, start_c });
+                    }
+                }
+                if depth == 0 {
+                    if let Some(target) = callee {
+                        if target != 0
+                            && target & 3 == 0
+                            && target != entry
+                            && in_executable_section(&execs, target)
+                        {
+                            let prev_gp = regs[28];
+                            start_c = Some(target);
+                            regs = [None; 32];
+                            regs[0] = Some(0);
+                            regs[25] = Some(target as u32);
+                            regs[28] = prev_gp;
+                            current_fn = target;
+                            pc = target;
+                            depth = 1;
+                            steps = 0;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            Control::Stop => break,
+        }
+    }
+    None
 }
 
 /// x86-64 SysV `_start` idiom: `main` is loaded into `rdi` immediately before the
@@ -3944,5 +4267,203 @@ mod tests {
         // SLEB 0x7f = -1.
         assert_eq!(read_sleb128(&[0x7f], 0), Some((-1, 1)));
         assert_eq!(read_sleb128(&[0x01], 0), Some((1, 1)));
+    }
+
+    // -- Section-header-less MIPS32 startup & PT_DYNAMIC entry recovery --------
+
+    fn without_elf32_sections(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes[32..36].fill(0); // e_shoff
+        bytes[48..50].fill(0); // e_shnum
+        bytes[50..52].fill(0); // e_shstrndx
+        bytes
+    }
+
+    #[test]
+    fn mips32_glibc_fixtures_recover_main_with_and_without_sections() {
+        for (name, expected_main) in [("plt_mips32", 0x400700u64), ("mips_gp_le32", 0x400704u64)] {
+            let orig = fixture(name);
+            let orig_file = object::File::parse(orig.as_slice()).expect("parse original");
+            assert_eq!(
+                libc_start_main_target(&orig_file, orig_file.entry()),
+                Some(expected_main),
+                "{name}: expected main with sections"
+            );
+
+            let stripped = without_elf32_sections(orig);
+            let stripped_file = object::File::parse(stripped.as_slice()).expect("parse stripped");
+            assert_eq!(stripped_file.sections().count(), 0);
+            assert_eq!(
+                libc_start_main_target(&stripped_file, stripped_file.entry()),
+                Some(expected_main),
+                "{name}: expected main without section headers"
+            );
+            let entries = collect_entries(&stripped_file, &stripped);
+            let existing = existing_function_addrs(&stripped_file, &stripped);
+            assert!(
+                entries.contains(&expected_main) || existing.contains(&expected_main),
+                "{name}: entries {entries:#x?} + existing {existing:#x?} must include main without section headers"
+            );
+        }
+    }
+
+    #[test]
+    fn mips32_be_musl_sectionless_recovers_main_start_c_and_dynamic_entries() {
+        // Minimal stripped, section-header-less MIPS32r2 BE ET_EXEC with musl
+        // _start -> _start_c -> __libc_start_main(main, ...) and PT_DYNAMIC
+        // DT_INIT + DT_INIT_ARRAY, no PT_GNU_EH_FRAME.
+        const BASE: u32 = 0x0040_0000;
+        const DATA_VMA: u32 = 0x0041_0000;
+        const DATA_OFF: usize = 0x1000;
+        const START_VMA: u32 = BASE + 0x0400;
+        const START_C_VMA: u32 = BASE + 0x0440;
+        const MAIN_VMA: u32 = BASE + 0x0500;
+        const INIT_VMA: u32 = BASE + 0x0540;
+        const CTOR_VMA: u32 = BASE + 0x0560;
+        const LIBC_STUB_VMA: u32 = BASE + 0x0600;
+        const DYN_VMA: u32 = DATA_VMA;
+        const INIT_ARR_VMA: u32 = DATA_VMA + 0x0100;
+        const GOT_VMA: u32 = DATA_VMA + 0x0200;
+        const GP_VAL: u32 = GOT_VMA + 0x7ff0;
+        const STR_VMA: u32 = BASE + 0x0200;
+        const SYM_VMA: u32 = BASE + 0x0240;
+
+        let mut buf = vec![0u8; 0x2000];
+        let put16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+        let put32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+
+        // ELF32 BE header (e_shnum = 0, e_shoff = 0)
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1; // ELFCLASS32
+        buf[5] = 2; // ELFDATA2MSB
+        buf[6] = 1;
+        put16(&mut buf, 16, 2); // ET_EXEC
+        put16(&mut buf, 18, 8); // EM_MIPS
+        put32(&mut buf, 20, 1);
+        put32(&mut buf, 24, START_VMA);
+        put32(&mut buf, 28, 52); // e_phoff
+        put32(&mut buf, 36, 0x7000_1007); // mips32r2, o32, pic, cpic, noreorder
+        put16(&mut buf, 40, 52);
+        put16(&mut buf, 42, 32);
+        put16(&mut buf, 44, 3); // 3 phdrs: PT_LOAD R E, PT_LOAD R W, PT_DYNAMIC
+
+        // PHDR 0: PT_LOAD R E [0x400000..0x401000)
+        put32(&mut buf, 52, 1);
+        put32(&mut buf, 56, 0);
+        put32(&mut buf, 60, BASE);
+        put32(&mut buf, 64, BASE);
+        put32(&mut buf, 68, 0x1000);
+        put32(&mut buf, 72, 0x1000);
+        put32(&mut buf, 76, 5); // PF_R | PF_X
+        put32(&mut buf, 80, 0x1000);
+
+        // PHDR 1: PT_LOAD R W [0x410000..0x411000)
+        put32(&mut buf, 84, 1);
+        put32(&mut buf, 88, DATA_OFF as u32);
+        put32(&mut buf, 92, DATA_VMA);
+        put32(&mut buf, 96, DATA_VMA);
+        put32(&mut buf, 100, 0x1000);
+        put32(&mut buf, 104, 0x1000);
+        put32(&mut buf, 108, 6); // PF_R | PF_W
+        put32(&mut buf, 112, 0x1000);
+
+        // PHDR 2: PT_DYNAMIC at DATA_OFF
+        let dyn_entries: [(u32, u32); 12] = [
+            (3, GOT_VMA),
+            (5, STR_VMA),
+            (6, SYM_VMA),
+            (10, 20),
+            (11, 16),
+            (12, INIT_VMA),
+            (25, INIT_ARR_VMA),
+            (27, 4),
+            (0x7000_000a, 3), // DT_MIPS_LOCAL_GOTNO
+            (0x7000_0011, 2), // DT_MIPS_SYMTABNO
+            (0x7000_0013, 1), // DT_MIPS_GOTSYM
+            (0, 0),
+        ];
+        put32(&mut buf, 116, 2);
+        put32(&mut buf, 120, DATA_OFF as u32);
+        put32(&mut buf, 124, DYN_VMA);
+        put32(&mut buf, 128, DYN_VMA);
+        put32(&mut buf, 132, (dyn_entries.len() * 8) as u32);
+        put32(&mut buf, 136, (dyn_entries.len() * 8) as u32);
+        put32(&mut buf, 140, 6);
+        put32(&mut buf, 144, 4);
+        for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+            put32(&mut buf, DATA_OFF + i * 8, tag);
+            put32(&mut buf, DATA_OFF + i * 8 + 4, val);
+        }
+
+        // .dynstr + .dynsym with __libc_start_main
+        let dynstr = b"\0__libc_start_main\0";
+        buf[0x200..0x200 + dynstr.len()].copy_from_slice(dynstr);
+        put32(&mut buf, 0x240 + 16, 1); // st_name
+        buf[0x240 + 16 + 12] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC, UND
+
+        // .init_array[0] = CTOR_VMA
+        put32(&mut buf, DATA_OFF + 0x100, CTOR_VMA);
+
+        // GOT: [0]=0, [1]=0x80000000, [2]=MAIN_VMA, [3]=LIBC_STUB_VMA
+        put32(&mut buf, DATA_OFF + 0x200 + 4, 0x8000_0000);
+        put32(&mut buf, DATA_OFF + 0x200 + 8, MAIN_VMA);
+        put32(&mut buf, DATA_OFF + 0x200 + 12, LIBC_STUB_VMA);
+
+        // musl _start at 0x400400 (bal +0x14; move $fp,$0; .gpword 2b,_start_c,_DYNAMIC; 1: ...)
+        let start_words: [u32; 15] = [
+            0x0411_0004,                            // bal +0x14 (0x400414)
+            0x0000_f025,                            // move $fp, $0
+            (START_VMA + 8).wrapping_sub(GP_VAL),   // .gpword 2b
+            START_C_VMA.wrapping_sub(GP_VAL),       // .gpword _start_c
+            DYN_VMA.wrapping_sub(GP_VAL),           // .gpword _DYNAMIC
+            0x8ffc_0000,                            // 1: lw $gp, 0($ra)
+            0x03fc_e023,                            // subu $gp, $ra, $gp
+            0x03a0_2025,                            // move $a0, $sp
+            0x8fe5_0008,                            // lw $a1, 8($ra)
+            0x00bc_2821,                            // addu $a1, $a1, $gp
+            0x8ff9_0004,                            // lw $t9, 4($ra)
+            0x033c_c821,                            // addu $t9, $t9, $gp
+            0x27bd_fff0,                            // addiu $sp, $sp, -16
+            0x0320_f809,                            // jalr $t9
+            0x0000_0000,                            // nop
+        ];
+        for (i, w) in start_words.iter().enumerate() {
+            put32(&mut buf, 0x400 + i * 4, *w);
+        }
+
+        // _start_c at 0x400440: computes $gp from $t9, loads $a0 = GOT[2] (MAIN_VMA), calls jal LIBC_STUB_VMA
+        let gp_disp = GP_VAL.wrapping_sub(START_C_VMA);
+        let lo = gp_disp as i16;
+        let hi = gp_disp.wrapping_sub(lo as i32 as u32) >> 16;
+        let start_c_words: [u32; 7] = [
+            0x3c1c_0000 | (hi & 0xffff),                       // lui $gp, hi
+            0x279c_0000 | (lo as u16 as u32),                  // addiu $gp, $gp, lo
+            0x0399_e021,                                       // addu $gp, $gp, $t9
+            0x8f84_8018,                                       // lw $a0, -0x7fe8($gp) -> GOT[2] = MAIN_VMA
+            0x0c00_0000 | ((LIBC_STUB_VMA >> 2) & 0x03ff_ffff), // jal LIBC_STUB_VMA
+            0x0000_0000,                                       // nop
+            0x03e0_0008,                                       // jr $ra
+        ];
+        for (i, w) in start_c_words.iter().enumerate() {
+            put32(&mut buf, 0x440 + i * 4, *w);
+        }
+
+        // main / init / ctor / stub: jr $ra; nop
+        for off in [0x500usize, 0x540, 0x560, 0x600] {
+            put32(&mut buf, off, 0x03e0_0008);
+            put32(&mut buf, off + 4, 0x0000_0000);
+        }
+
+        let file = object::File::parse(buf.as_slice()).expect("parse synthetic MIPS32 BE ELF");
+        assert_eq!(file.sections().count(), 0);
+        let entries = collect_entries(&file, &buf);
+        assert!(entries.contains(&u64::from(START_VMA)), "missing _start: {entries:#x?}");
+        assert!(entries.contains(&u64::from(START_C_VMA)), "missing _start_c: {entries:#x?}");
+        assert!(entries.contains(&u64::from(MAIN_VMA)), "missing main: {entries:#x?}");
+        assert!(entries.contains(&u64::from(INIT_VMA)), "missing DT_INIT: {entries:#x?}");
+        assert!(entries.contains(&u64::from(CTOR_VMA)), "missing DT_INIT_ARRAY[0]: {entries:#x?}");
+
+        let names = collect_entry_names(&file, &entries);
+        assert!(names.contains(&(u64::from(INIT_VMA), "_DT_INIT".to_string())));
+        assert!(names.contains(&(u64::from(CTOR_VMA), "_INIT_0".to_string())));
     }
 }
