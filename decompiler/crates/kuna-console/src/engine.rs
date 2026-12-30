@@ -3734,6 +3734,14 @@ impl ConsoleProgram {
                 .collect(),
             &self.raw_excluded_spans,
         );
+        let backed = subtract_spans(
+            self.sections()
+                .into_iter()
+                .filter(|(_, _, flags)| flags & section_flags::NOLOAD == 0)
+                .map(|(addr, size, _)| (addr, addr.saturating_add(size)))
+                .collect(),
+            &self.raw_excluded_spans,
+        );
         let seeds: Vec<u64> =
             self.pending_synthetic_entries.iter().map(|addr| addr.get_offset()).collect();
         assertion_roots.retain(|&vma| exec.iter().any(|&(lo, hi)| (lo..hi).contains(&vma)));
@@ -3748,7 +3756,7 @@ impl ConsoleProgram {
         // writable for its candidate walk.
         let _scope = if for_fid { translate.decode_context_scope() } else { None };
         kuna_analysis::listing::kuna_rawdiscover::discover(
-            arch, translate, code_space, &exec, &seeds, assertion_roots, &declared,
+            arch, translate, code_space, &exec, &backed, &seeds, assertion_roots, &declared,
             self.mz_evidence.as_ref(),
         )
     }

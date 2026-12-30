@@ -60,6 +60,7 @@ pub(super) struct ArmWalkMode {
 }
 
 /// The SLEIGH `TMode` field shared by the object and raw ARM walks.
+#[derive(Clone, Copy)]
 pub(super) struct ModeField {
     word: usize,
     shift: u32,

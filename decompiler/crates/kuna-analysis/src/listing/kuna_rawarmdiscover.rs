@@ -21,6 +21,7 @@ use smallvec::SmallVec;
 
 use super::classify::{Classified, absolute_branch_target, classify};
 use super::decode::decode_ops;
+use super::kuna_armindirect::{self, IndirectContext, IndirectPass};
 use super::kuna_armsweep;
 use super::kuna_armwalkmode::{ModeField, RETURN_SEARCH_LIMIT, ReturnSearch, return_evidence};
 use super::kuna_rawdiscover::{RawDiscovery, measure_declared_roots};
@@ -29,11 +30,13 @@ use super::walk::in_exec;
 use super::{Listing, ListingDetail, kuna_callerreads, kuna_rawextent};
 use crate::pass::ContextPaint;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn discover(
     arch: &Architecture,
     translate: &dyn Translate,
     space: &Rc<AddrSpace>,
     ranges: &[(u64, u64)],
+    scan_ranges: &[(u64, u64)],
     seeds: &[u64],
     assertion_roots: &mut BTreeSet<u64>,
     declared: &[u64],
@@ -53,13 +56,49 @@ pub(super) fn discover(
     let mut walk = Walk {
         translate, space, field, hint,
         ops: Vec::new(), functions: Vec::new(), pending: Vec::new(),
-        visited: FxHashSet::default(), visited_functions: FxHashSet::default(),
+        visited: FxHashSet::default(), covered: BTreeMap::new(),
+        visited_functions: FxHashSet::default(),
         decoded_functions: FxHashSet::default(),
         call_modes: swept.switched,
     };
     walk.enqueue_roots(seeds);
     walk.enqueue_mode_roots(&swept.targets);
     walk.run(&coverage, None, &mut changed_context);
+
+    // Recover indirect/table-only functions in uncovered gaps: pointer-table
+    // prologues, conservative epilogue-matched LR prologues, and frameless
+    // pointer-table leaf callbacks. Walk each pass's entries before the next.
+    let mut known_entries: BTreeSet<u64> = seeds.iter().copied().collect();
+    known_entries.extend(walk.decoded_functions.iter().copied());
+    let indirect_ctx = IndirectContext {
+        arch,
+        translate,
+        code_space: space,
+        exec_ranges: &coverage,
+        scan_ranges,
+        field: Some(&field),
+        hint,
+    };
+    let pointers = kuna_armindirect::collect_code_pointers(&indirect_ctx, &walk.covered);
+    for pass in [
+        IndirectPass::PointerPrologue,
+        IndirectPass::LrPrologue,
+        IndirectPass::PointerLeaf,
+    ] {
+        let found = kuna_armindirect::discover_pass(
+            &indirect_ctx,
+            pass,
+            &pointers,
+            &walk.covered,
+            &known_entries,
+        );
+        if !found.is_empty() {
+            walk.enqueue_roots(&found);
+            walk.run(&coverage, None, &mut changed_context);
+            known_entries.extend(walk.decoded_functions.iter().copied());
+        }
+    }
+
     drop(scratch);
     let mut entries: Vec<u64> = seeds.to_vec();
     entries.extend(walk.decoded_functions.iter().copied());
@@ -179,6 +218,7 @@ struct Walk<'a> {
     functions: Vec<Item>,
     pending: Vec<Item>,
     visited: FxHashSet<ModeAddress>,
+    covered: BTreeMap<u64, u32>,
     visited_functions: FxHashSet<Item>,
     decoded_functions: FxHashSet<u64>,
     /// The `TMode` each direct call of the candidate walk committed at its target.
@@ -253,8 +293,14 @@ impl Walk<'_> {
                     }
                     continue;
                 }
-                if proof.is_none() && is_entry {
-                    self.decoded_functions.insert(addr);
+                if proof.is_none() {
+                    self.covered
+                        .entry(addr)
+                        .and_modify(|prev| *prev = (*prev).max(len))
+                        .or_insert(len);
+                    if is_entry {
+                        self.decoded_functions.insert(addr);
+                    }
                 }
                 let flow = classify(&self.ops, addr, len);
                 let mut callee = None;

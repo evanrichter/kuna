@@ -91,6 +91,7 @@ pub fn discover(
     translate: &dyn Translate,
     code_space: &Rc<AddrSpace>,
     exec_ranges: &[(u64, u64)],
+    scan_ranges: &[(u64, u64)],
     seeds: &[u64],
     mut assertion_roots: BTreeSet<u64>,
     declared: &[u64],
@@ -108,7 +109,7 @@ pub fn discover(
     }
     if mz.is_none() {
         let arm = super::kuna_rawarmdiscover::discover(
-            arch, translate, code_space, exec_ranges, seeds, &mut assertion_roots, declared,
+            arch, translate, code_space, exec_ranges, scan_ranges, seeds, &mut assertion_roots, declared,
         );
         if let Some(arm) = arm {
             return arm;
@@ -119,11 +120,15 @@ pub fn discover(
         db.get_variable_value(b"TMode", &Address::new(Rc::clone(code_space), seeds[0])).ok()
     }) == Some(1);
     let mut roots: Vec<u64> = seeds.to_vec();
+    let arm_field = if mz.is_none() && arm32 {
+        super::kuna_armwalkmode::ModeField::from_arch(arch)
+    } else {
+        None
+    };
+    let arm_hint = arm_field.as_ref().map_or(0, |f| f.get(arch, code_space, seeds[0]));
     if mz.is_none() && arm32 {
-        let field = super::kuna_armwalkmode::ModeField::from_arch(arch);
-        let hint = field.as_ref().map_or(0, |f| f.get(arch, code_space, seeds[0]));
         let swept = super::kuna_armsweep::sweep_arm_call_targets(
-            arch, translate, code_space, exec_ranges, seeds, field.as_ref(), hint,
+            arch, translate, code_space, exec_ranges, seeds, arm_field.as_ref(), arm_hint,
         );
         roots.extend(swept.targets.into_iter().map(|(target, _)| target));
     } else {
@@ -146,7 +151,7 @@ pub fn discover(
 
     // Preserve the ordinary seed/sweep descent. The partition listing retains
     // length and flow records without disassembly text or cross-references.
-    let listing = Listing::build_raw(
+    let mut listing = Listing::build_raw(
         arch,
         translate,
         code_space,
@@ -154,6 +159,64 @@ pub fn discover(
         &roots,
         ListingDetail::PARTITION_ONLY,
     );
+
+    if mz.is_none() && arm32 {
+        let indirect_ctx = super::kuna_armindirect::IndirectContext {
+            arch,
+            translate,
+            code_space,
+            exec_ranges,
+            scan_ranges,
+            field: arm_field.as_ref(),
+            hint: arm_hint,
+        };
+        let mut covered: BTreeMap<u64, u32> = listing
+            .instructions()
+            .map(|(&addr, insn)| (addr, insn.len))
+            .collect();
+        let mut known_entries: BTreeSet<u64> = seeds.iter().copied().collect();
+        known_entries.extend(listing.functions().map(|(&vma, _)| vma));
+        let pointers = super::kuna_armindirect::collect_code_pointers(&indirect_ctx, &covered);
+        for pass in [
+            super::kuna_armindirect::IndirectPass::PointerPrologue,
+            super::kuna_armindirect::IndirectPass::LrPrologue,
+            super::kuna_armindirect::IndirectPass::PointerLeaf,
+        ] {
+            let found = super::kuna_armindirect::discover_pass(
+                &indirect_ctx,
+                pass,
+                &pointers,
+                &covered,
+                &known_entries,
+            );
+            if !found.is_empty() {
+                roots.extend(found.iter().copied());
+                let resumed = super::walk::WalkState {
+                    insns: listing.insns,
+                    refs: Vec::new(),
+                    funcs: listing.funcs,
+                    stack_callback_refs: BTreeMap::new(),
+                    mode_runs: Vec::new(),
+                };
+                listing = Listing::build_raw_resuming(
+                    arch,
+                    translate,
+                    code_space,
+                    exec_ranges,
+                    &found,
+                    ListingDetail::PARTITION_ONLY,
+                    Some(resumed),
+                );
+                covered = listing
+                    .instructions()
+                    .map(|(&addr, insn)| (addr, insn.len))
+                    .collect();
+                known_entries.extend(listing.functions().map(|(&vma, _)| vma));
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+    }
 
     let mut out: Vec<u64> = seeds.to_vec();
     out.extend(listing.functions().map(|(&vma, _)| vma));

@@ -323,7 +323,7 @@ fn raw_arm_sweep_filters_phantom_data_calls_and_measures_literal_trampoline() {
         .collect();
     assert_eq!(
         entries,
-        vec![(0x0000, 16), (0x0014, 8), (0x0030, 8), (0x0050, 8), (0x0060, 8)],
+        vec![(0x0000, 16), (0x0014, 8), (0x0020, 12), (0x0030, 8), (0x0050, 8), (0x0060, 8)],
         "{rows:?}"
     );
 }
@@ -342,7 +342,7 @@ fn raw_thumb_sweep_filters_phantom_data_calls() {
     write_halves(&mut bytes, 0x0000, &[0xb500, 0xf000, 0xf805, 0xbd00]);
     // 0x0010: movs r0, #1; bx lr.
     write_halves(&mut bytes, 0x0010, &[0x2001, 0x4770]);
-    // 0x0020 (uncalled): push {lr}; bl 0x0030; pop {pc} -> 0x0030 found by sweep.
+    // 0x0020 (uncalled): push {lr}; bl 0x0030; pop {pc} -> 0x0020 found by prologue, 0x0030 by call/sweep.
     write_halves(&mut bytes, 0x0020, &[0xb500, 0xf000, 0xf805, 0xbd00]);
     // 0x0030: movs r0, #7; bx lr.
     write_halves(&mut bytes, 0x0030, &[0x2007, 0x4770]);
@@ -374,6 +374,156 @@ fn raw_thumb_sweep_filters_phantom_data_calls() {
         let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
         let rows = doc["functions"].as_array().expect("functions array");
         let entries: Vec<u64> = rows.iter().map(|row| row["address"].as_u64().unwrap()).collect();
-        assert_eq!(entries, vec![0x0000, 0x0010, 0x0030], "{target}: {rows:?}");
+        assert_eq!(entries, vec![0x0000, 0x0010, 0x0020, 0x0030], "{target}: {rows:?}");
     }
+}
+
+#[test]
+fn raw_thumb_discovers_indirect_pointer_table_and_prologue_functions() {
+    const BASE: u32 = 0x0800_0000;
+    let mut bytes = vec![0u8; 0x260];
+    let write_halves = |buf: &mut [u8], at: usize, halves: &[u16]| {
+        for (i, &h) in halves.iter().enumerate() {
+            let off = at + i * 2;
+            buf[off..off + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    };
+    let write_words = |buf: &mut [u8], at: usize, words: &[u32]| {
+        for (i, &w) in words.iter().enumerate() {
+            let off = at + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    // 0x0800_0040 (seed): push {lr}; bl 0x0800_0050; pop {pc}.
+    write_halves(&mut bytes, 0x0040, &[0xb500, 0xf000, 0xf805, 0xbd00]);
+    // 0x0800_0050 (direct callee): movs r0, #1; bx lr.
+    write_halves(&mut bytes, 0x0050, &[0x2001, 0x4770]);
+
+    // 0x0800_0100 (table-only Cortex-M callback):
+    // push {r4-r7, lr}; ldr r4, [pc, #260]; add.w r3, r4, r0, lsl #5;
+    // ldrb.w r3, [r3, #0x454]; cbnz r3, +0x10; pop {r4-r7, pc}; movs r0, #1; pop {r4-r7, pc}.
+    bytes[0x0100..0x0110].copy_from_slice(&[
+        0xf0, 0xb5, 0x41, 0x4c, 0x04, 0xeb, 0x40, 0x13, 0x93, 0xf8, 0x54, 0x34, 0x03, 0xb9, 0xf0,
+        0xbd,
+    ]);
+    write_halves(&mut bytes, 0x0110, &[0x2001, 0xbdf0]);
+    write_words(&mut bytes, 0x0208, &[0x2000_0000]);
+
+    // 0x0800_0120 (non-LR frame-prologue callback, table-only):
+    // push {r4}; adds r4, r0, #3; mov r0, r4; pop {r4}; bx lr.
+    write_halves(&mut bytes, 0x0120, &[0xb410, 0x1cc4, 0x4620, 0xbc10, 0x4770]);
+    // 0x0800_0140 (frameless leaf callback, table-only): movs r0, #7; bx lr.
+    write_halves(&mut bytes, 0x0140, &[0x2007, 0x4770]);
+    // 0x0800_0160 (unreferenced LR-prologue function, no pointer word):
+    // push {r4-r7, lr}; movs r0, #5; bl 0x0800_0180; pop {r4-r7, pc}.
+    write_halves(&mut bytes, 0x0160, &[0xb5f0, 0x2005, 0xf000, 0xf80c, 0xbdf0]);
+    // 0x0800_0180 (helper called by 0x0800_0160): adds r0, #2; bx lr.
+    write_halves(&mut bytes, 0x0180, &[0x3002, 0x4770]);
+
+    // Negative traps: mismatched unreferenced prologue and ASCII containing 0xb5.
+    write_halves(&mut bytes, 0x01a0, &[0xb5f0, 0x2000, 0xbd10]);
+    bytes[0x01c0..0x01d0].copy_from_slice(b"\x10\xb5Hello, world!\0");
+
+    // Embedded function-pointer table at 0x0800_0220 (+ interior and ASCII pointers).
+    write_words(
+        &mut bytes,
+        0x0220,
+        &[BASE + 0x0101, BASE + 0x0121, BASE + 0x0141, BASE + 0x0103, BASE + 0x01c1],
+    );
+
+    let image = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(image.path(), &bytes).unwrap();
+    let specs = common::repo_root().join("specs");
+    let (stdout, stderr, status) = common::run_kuna(&[
+        "functions", image.path().to_str().unwrap(), "--json", "--raw-image", "--target",
+        "ARM:LE:32:Cortex:default", "--base", "0x08000000", "--isa", "thumb", "--entry",
+        "0x08000041", "--sleighpath", specs.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
+    let rows = doc["functions"].as_array().expect("functions array");
+    let entries: Vec<u64> = rows.iter().map(|row| row["address"].as_u64().unwrap()).collect();
+    assert_eq!(
+        entries,
+        vec![
+            0x0800_0040,
+            0x0800_0050,
+            0x0800_0100,
+            0x0800_0120,
+            0x0800_0140,
+            0x0800_0160,
+            0x0800_0180,
+        ],
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn raw_arm_discovers_indirect_pointer_table_and_prologue_functions() {
+    let mut bytes = vec![0u8; 0x200];
+    let write_words = |buf: &mut [u8], at: usize, words: &[u32]| {
+        for (i, &w) in words.iter().enumerate() {
+            let off = at + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    // 0x0000 (seed): push {lr}; bl 0x0010; pop {pc}.
+    write_words(&mut bytes, 0x0000, &[0xe92d_4000, 0xeb00_0001, 0xe8bd_8000]);
+    // 0x0010 (direct callee): mov r0, #1; bx lr.
+    write_words(&mut bytes, 0x0010, &[0xe3a0_0001, 0xe12f_ff1e]);
+
+    // 0x0040 (table-only A32 callback):
+    // push {r4-r8, lr}; sub sp, sp, #40; mov r6, r0; mov r7, r2;
+    // add r0, r6, r7; add sp, sp, #40; pop {r4-r8, pc}.
+    bytes[0x0040..0x0050].copy_from_slice(&[
+        0xf0, 0x41, 0x2d, 0xe9, 0x28, 0xd0, 0x4d, 0xe2, 0x00, 0x60, 0xa0, 0xe1, 0x02, 0x70, 0xa0,
+        0xe1,
+    ]);
+    write_words(&mut bytes, 0x0050, &[0xe086_0007, 0xe28d_d028, 0xe8bd_81f0]);
+
+    // 0x0080 (unreferenced A32 LR-prologue with interworking `ldmia {..,lr}; bx lr`):
+    write_words(
+        &mut bytes,
+        0x0080,
+        &[0xe92d_41f0, 0xe24d_d028, 0xe3a0_000b, 0xe28d_d028, 0xe8bd_41f0, 0xe12f_ff1e],
+    );
+    // 0x00c0 (frameless leaf callback, table-only): mov r0, #99; bx lr.
+    write_words(&mut bytes, 0x00c0, &[0xe3a0_0063, 0xe12f_ff1e]);
+    // 0x00e0 (non-LR frame-prologue callback, table-only):
+    write_words(&mut bytes, 0x00e0, &[0xe24d_d010, 0xe3a0_0005, 0xe28d_d010, 0xe12f_ff1e]);
+
+    // 0x0140: function-pointer table + small integers, interior pointers, and data pointers.
+    write_words(
+        &mut bytes,
+        0x0140,
+        &[0x0040, 0x00c0, 0x00e0, 0x0004, 0x0008, 0x0044, 0x0180, 0x01a0],
+    );
+    bytes[0x0180..0x01a0].copy_from_slice(b"ARM firmware rodata string!\0\0\0\0\0");
+    bytes[0x01a0..0x01b8].copy_from_slice(&[
+        0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x00, 0xfe, 0x20, 0xfe, 0x20,
+        0xfe, 0xc0, 0xcc, 0xc0, 0xa3, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    let image = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(image.path(), &bytes).unwrap();
+    let specs = common::repo_root().join("specs");
+    let (stdout, stderr, status) = common::run_kuna(&[
+        "functions", image.path().to_str().unwrap(), "--json", "--raw-image", "--target",
+        "ARM:LE:32:v4t:default", "--base", "0x0", "--isa", "arm", "--entry", "0x0",
+        "--sleighpath", specs.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).expect("functions JSON");
+    let rows = doc["functions"].as_array().expect("functions array");
+    let entries: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|row| (row["address"].as_u64().unwrap(), row["size"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(0x0000, 12), (0x0010, 8), (0x0040, 28), (0x0080, 24), (0x00c0, 8), (0x00e0, 16)],
+        "{rows:?}"
+    );
 }

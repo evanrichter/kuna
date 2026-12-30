@@ -393,7 +393,7 @@ fn peek_plausible_insn(
 /// Whether raw instruction `bytes` in `mode` (0 = A32, 1 = Thumb) are not
 /// zero-fill, erased flash (`0xff`), `udf`/`bkpt`, or an orphaned 16-bit Thumb
 /// `BL`/`BLX` halfword (`0xe800..=0xffff`).
-fn is_plausible_insn(mode: u32, bytes: &[u8], big_endian: bool) -> bool {
+pub(super) fn is_plausible_insn(mode: u32, bytes: &[u8], big_endian: bool) -> bool {
     if bytes.is_empty()
         || bytes.iter().all(|&b| b == 0x00)
         || bytes.iter().all(|&b| b == 0xff)
@@ -427,7 +427,7 @@ fn is_plausible_insn(mode: u32, bytes: &[u8], big_endian: bool) -> bool {
 }
 
 /// Whether an A32 instruction word can write CPSR condition flags (N/Z/C/V).
-fn a32_sets_flags(word: u32) -> bool {
+pub(super) fn a32_sets_flags(word: u32) -> bool {
     // VFP `vmrs APSR_nzcv, FPSCR` (`fmstat`), or `MSR CPSR_..., ...` (R=0).
     let status_write = (word & 0x0fff_ffff) == 0x0ef1_fa10
         || (word & 0x0fb0_fff0) == 0x0120_f000
@@ -442,7 +442,7 @@ fn a32_sets_flags(word: u32) -> bool {
 
 /// Whether an unconditional A32 instruction ends straight-line flag liveness
 /// (branch, return, or call clobbering CPSR).
-fn a32_clobbers_or_ends_flags(word: u32) -> bool {
+pub(super) fn a32_clobbers_or_ends_flags(word: u32) -> bool {
     let op = (word >> 24) & 0x0f;
     // B, BL, ARMv5+ BLX, BX/BLX rm, LDM {..., pc}, or LDR pc, ...
     op == 0x0a
@@ -456,16 +456,16 @@ fn age_step(age: Option<u8>) -> Option<u8> {
     age.and_then(|n| (n < FLAG_SETTER_WINDOW).then_some(n + 1))
 }
 
-fn mode_alignment(mode: u32) -> u64 {
+pub(super) fn mode_alignment(mode: u32) -> u64 {
     if mode == 0 { 4 } else { 2 }
 }
 
-fn span_in_ranges(ranges: &[(u64, u64)], vma: u64, len: u64) -> bool {
+pub(super) fn span_in_ranges(ranges: &[(u64, u64)], vma: u64, len: u64) -> bool {
     let Some(end) = vma.checked_add(len) else { return false };
     ranges.iter().any(|&(lo, hi)| lo <= vma && end <= hi)
 }
 
-fn read_bytes(
+pub(super) fn read_bytes(
     loader: &RefCell<Box<dyn LoadImage>>,
     code_space: &Rc<AddrSpace>,
     vma: u64,
@@ -475,12 +475,12 @@ fn read_bytes(
     loader.try_borrow_mut().is_ok_and(|mut loader| loader.load_fill(out, &at).is_ok())
 }
 
-fn read_u16(bytes: &[u8], big_endian: bool) -> u16 {
+pub(super) fn read_u16(bytes: &[u8], big_endian: bool) -> u16 {
     let pair = [bytes[0], bytes[1]];
     if big_endian { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
 }
 
-fn read_u32(bytes: &[u8], big_endian: bool) -> u32 {
+pub(super) fn read_u32(bytes: &[u8], big_endian: bool) -> u32 {
     let word = [bytes[0], bytes[1], bytes[2], bytes[3]];
     if big_endian { u32::from_be_bytes(word) } else { u32::from_le_bytes(word) }
 }

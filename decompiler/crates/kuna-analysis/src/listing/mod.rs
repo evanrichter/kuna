@@ -45,6 +45,7 @@ pub mod kuna_dosexit;
 pub(crate) mod kuna_pcode;
 mod kuna_dispatchframe;
 pub mod kuna_mzsweep;
+mod kuna_armindirect;
 mod kuna_armsweep;
 pub mod kuna_rawdiscover;
 mod kuna_rawarmdiscover;
