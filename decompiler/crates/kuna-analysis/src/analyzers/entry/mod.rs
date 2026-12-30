@@ -1970,22 +1970,103 @@ pub fn scan_eh_frame_starts(file: &object::File) -> Vec<u64> {
     scan_eh_frame_starts_sized(file, if file.is_64() { 8 } else { 4 })
 }
 
+/// `.eh_frame`'s `(vma, bytes)`: the section when the image has a section
+/// table, or the tail of the `PT_LOAD` segment holding the address named by
+/// `PT_GNU_EH_FRAME`'s `.eh_frame_hdr` when section headers are absent.
+pub(super) fn eh_frame_bytes<'data>(file: &object::File<'data>) -> Option<(u64, &'data [u8])> {
+    if !matches!(file.format(), object::BinaryFormat::Elf) {
+        return None;
+    }
+    if let Some(sec) = file.section_by_name(".eh_frame") {
+        let data = sec.data().ok()?;
+        return (!data.is_empty()).then_some((sec.address(), data));
+    }
+    eh_frame_from_phdr(file)
+}
+
+fn eh_frame_from_phdr<'data>(file: &object::File<'data>) -> Option<(u64, &'data [u8])> {
+    let le = file.is_little_endian();
+    match file {
+        object::File::Elf32(elf) => eh_frame_from_elf_phdr(elf, 4, le),
+        object::File::Elf64(elf) => eh_frame_from_elf_phdr(elf, 8, le),
+        _ => None,
+    }
+}
+
+fn eh_frame_from_elf_phdr<'data, Elf: object::read::elf::FileHeader>(
+    elf: &object::read::elf::ElfFile<'data, Elf, &'data [u8]>,
+    ptr_size: usize,
+    le: bool,
+) -> Option<(u64, &'data [u8])> {
+    use object::read::elf::ProgramHeader;
+    let endian = elf.endian();
+    let hdr = elf
+        .elf_program_headers()
+        .iter()
+        .find(|h| h.p_type(endian) == object::elf::PT_GNU_EH_FRAME)?;
+    let hdr_vma: u64 = hdr.p_vaddr(endian).into();
+    let hdr_data = hdr.data(endian, elf.data()).ok()?;
+    if hdr_data.len() < 4 || hdr_data[0] != 1 {
+        return None;
+    }
+    let enc = hdr_data[1];
+    if !matches!(enc & 0x70, 0x00 | DW_EH_PE_PCREL | DW_EH_PE_DATAREL) {
+        return None;
+    }
+    let eh_vma = decode_eh_pointer_ordered(
+        enc,
+        hdr_vma.wrapping_add(4),
+        hdr_vma,
+        hdr_data,
+        4,
+        ptr_size,
+        le,
+    )?;
+    let data = elf_tail_at(elf, eh_vma)?;
+    Some((eh_vma, data))
+}
+
+fn elf_tail_at<'data, Elf: object::read::elf::FileHeader>(
+    elf: &object::read::elf::ElfFile<'data, Elf, &'data [u8]>,
+    vma: u64,
+) -> Option<&'data [u8]> {
+    use object::read::elf::ProgramHeader;
+    let endian = elf.endian();
+    for header in elf.elf_program_headers() {
+        if header.p_type(endian) != object::elf::PT_LOAD {
+            continue;
+        }
+        let start: u64 = header.p_vaddr(endian).into();
+        let Ok(data) = header.data(endian, elf.data()) else {
+            continue;
+        };
+        let Some(off) = vma.checked_sub(start) else {
+            continue;
+        };
+        let Ok(off) = usize::try_from(off) else {
+            continue;
+        };
+        if off < data.len() {
+            return Some(&data[off..]);
+        }
+    }
+    None
+}
+
+fn elf_bytes_at<'data>(file: &object::File<'data>, vma: u64) -> Option<&'data [u8]> {
+    match file {
+        object::File::Elf32(elf) => elf_tail_at(elf, vma),
+        object::File::Elf64(elf) => elf_tail_at(elf, vma),
+        _ => None,
+    }
+}
+
 /// As [`scan_eh_frame_starts`] but with an explicit absptr pointer size.
 fn scan_eh_frame_starts_sized(file: &object::File, ptr_size: usize) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
-    if !matches!(file.format(), object::BinaryFormat::Elf) {
-        return out;
-    }
-    let Some(sec) = file.section_by_name(".eh_frame") else {
+    let Some((sec_vma, data)) = eh_frame_bytes(file) else {
         return out;
     };
-    let sec_vma = sec.address();
-    let Ok(data) = sec.data() else {
-        return out;
-    };
-    if data.is_empty() {
-        return out;
-    }
     let le = file.is_little_endian();
 
     // CIE-offset -> FDE pointer-encoding byte. A flat Vec lookup (no HashMap),
@@ -2109,28 +2190,14 @@ pub fn scan_eh_frame_landing_pads(file: &object::File) -> Vec<u64> {
 
 fn scan_eh_frame_landing_pads_sized(file: &object::File, ptr_size: usize) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
-    if !matches!(file.format(), object::BinaryFormat::Elf) {
-        return out;
-    }
-    let Some(sec) = file.section_by_name(".eh_frame") else {
+    let Some((sec_vma, data)) = eh_frame_bytes(file) else {
         return out;
     };
-    let sec_vma = sec.address();
-    let Ok(data) = sec.data() else {
-        return out;
-    };
-    if data.is_empty() {
-        return out;
-    }
-    // The `.gcc_except_table` bytes, read by VMA (the LSDA + call-site table live
-    // here, not in `.eh_frame`). Absent ⇒ no landing pads.
-    let Some(gcc) = file.section_by_name(".gcc_except_table") else {
-        return out;
-    };
-    let gcc_vma = gcc.address();
-    let Ok(gcc_data) = gcc.data() else {
-        return out;
-    };
+    // The `.gcc_except_table` bytes, read by VMA when sections are present,
+    // or from the containing `PT_LOAD` segment when section headers are absent.
+    let gcc_section = file
+        .section_by_name(".gcc_except_table")
+        .and_then(|sec| Some((sec.address(), sec.data().ok()?)));
     let le = file.is_little_endian();
 
     // CIE-offset -> decoded augmentation (FDE encoding + LSDA encoding). A flat Vec
@@ -2226,9 +2293,15 @@ fn scan_eh_frame_landing_pads_sized(file: &object::File, ptr_size: usize) -> Vec
             }
             // Decode the `.gcc_except_table` LSDA at `lsda_ptr`. lpStart defaults to
             // the FDE's pcBegin when the LSDA omits its own lpStart.
-            decode_lsda_landing_pads(
-                gcc_data, gcc_vma, lsda_ptr, pc_begin, ptr_size, le, &mut out,
-            );
+            if let Some((gcc_vma, gcc_data)) = gcc_section {
+                decode_lsda_landing_pads(
+                    gcc_data, gcc_vma, lsda_ptr, pc_begin, ptr_size, le, &mut out,
+                );
+            } else if let Some(gcc_data) = elf_bytes_at(file, lsda_ptr) {
+                decode_lsda_landing_pads(
+                    gcc_data, lsda_ptr, lsda_ptr, pc_begin, ptr_size, le, &mut out,
+                );
+            }
         }
         o = next;
     }
@@ -2979,6 +3052,48 @@ mod tests {
         let file = object::File::parse(bytes.as_slice()).expect("parse fauxware");
         let starts = scan_eh_frame_starts(&file);
         assert!(starts.contains(&0x400500), "first FDE pcBegin should be 0x400500");
+    }
+
+    // -- Section-header-less ELF fallback via PT_GNU_EH_FRAME -----------------
+
+    #[test]
+    fn eh_frame_oracles_use_pt_gnu_eh_frame_without_sections() {
+        for name in ["fauxware", "entrymain_aarch64", "stripped_dynamic_x86_64"] {
+            let orig_bytes = fixture(name);
+            let orig_file = object::File::parse(orig_bytes.as_slice()).expect("parse original");
+            let want_starts = scan_eh_frame_starts(&orig_file);
+            let want_bodies = kuna_fdeinterior::scan_fde_bodies(&orig_file);
+            assert!(!want_starts.is_empty(), "{name}: expected FDE starts");
+            assert!(!want_bodies.is_empty(), "{name}: expected FDE bodies");
+
+            let stripped_bytes = without_sections(orig_bytes);
+            let stripped_file =
+                object::File::parse(stripped_bytes.as_slice()).expect("parse stripped");
+            assert_eq!(stripped_file.sections().count(), 0, "{name}: must have no sections");
+
+            assert_eq!(
+                scan_eh_frame_starts(&stripped_file),
+                want_starts,
+                "{name}: scan_eh_frame_starts mismatch without section headers"
+            );
+            assert_eq!(
+                kuna_fdeinterior::scan_fde_bodies(&stripped_file),
+                want_bodies,
+                "{name}: scan_fde_bodies mismatch without section headers"
+            );
+        }
+
+        // Verify LSDA landing pads also resolve through PT_GNU_EH_FRAME + PT_LOAD.
+        let orig_bytes = fixture("eh_lsda_x86_64");
+        let orig_file = object::File::parse(orig_bytes.as_slice()).expect("parse eh_lsda_x86_64");
+        let want_pads = scan_eh_frame_landing_pads(&orig_file);
+        assert!(!want_pads.is_empty(), "eh_lsda_x86_64: expected landing pads");
+
+        let stripped_bytes = without_sections(orig_bytes);
+        let stripped_file =
+            object::File::parse(stripped_bytes.as_slice()).expect("parse stripped eh_lsda_x86_64");
+        assert_eq!(stripped_file.sections().count(), 0);
+        assert_eq!(scan_eh_frame_landing_pads(&stripped_file), want_pads);
     }
 
     // -- `.eh_frame` LSDA landing pads (eh_lsda_x86_64, the gated headline) ----

@@ -169,19 +169,9 @@ pub fn scan_fde_bodies(file: &object::File) -> Vec<(u64, u64)> {
 
 fn scan_fde_bodies_sized(file: &object::File, ptr_size: usize) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
-    if !matches!(file.format(), object::BinaryFormat::Elf) {
-        return out;
-    }
-    let Some(sec) = file.section_by_name(".eh_frame") else {
+    let Some((sec_vma, data)) = super::eh_frame_bytes(file) else {
         return out;
     };
-    let sec_vma = sec.address();
-    let Ok(data) = sec.data() else {
-        return out;
-    };
-    if data.is_empty() {
-        return out;
-    }
     let le = file.is_little_endian();
 
     let mut cie_enc: Vec<(usize, u8)> = Vec::new();
